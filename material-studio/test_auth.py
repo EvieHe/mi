@@ -1,4 +1,4 @@
-import subprocess, os, tempfile, time, json, urllib.request,urllib.error, http.cookies,sys
+import subprocess, os, tempfile, time, json, urllib.request,urllib.error, http.cookies,sys,base64
 from pathlib import Path
 root=Path(__file__).parent
 with tempfile.TemporaryDirectory() as t:
@@ -33,6 +33,15 @@ with tempfile.TemporaryDirectory() as t:
         r=req('/api/items',cookie=c3);assert r[0]==200;items=json.loads(r[1]);assert len(items)==6
         items[0]['status']='favorite';assert req('/api/items',items,c3,method='PUT')[0]==200;assert json.loads(req('/api/items',cookie=c3)[1])[0]['status']=='favorite'
         assert req('/api/items',items,c3,origin='https://evil.example',method='PUT')[0]==403
+        png=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jkBcAAAAASUVORK5CYII=')
+        raw=urllib.request.Request(base+'/api/images',data=png,headers={'Content-Type':'image/png','Origin':base,'X-Mi-Request':'1','Cookie':c3})
+        with urllib.request.urlopen(raw) as rr: image=json.loads(rr.read())['image']
+        assert req(image)[0]==401 and req(image,cookie=c3)[1]==png
+        items.append({'id':'screenshot-test','text':'测试截图','category':'封面灵感','cover':True,'status':'favorite','image':image})
+        assert req('/api/items',items,c3,method='PUT')[0]==200
+        catalog=json.loads(req('/api/catalog?cover=1&limit=5',cookie=c3)[1]);assert catalog['count']==1 and catalog['items'][0]['id']=='screenshot-test' and 'image' not in catalog['items'][0]
+        assert req(catalog['items'][0]['imageRef'],cookie=c3)[1]==png
+        assert req('/api/catalog')[0]==401
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401
