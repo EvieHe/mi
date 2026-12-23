@@ -14,6 +14,12 @@ with tempfile.TemporaryDirectory() as d:
    page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,permissions=['clipboard-read','clipboard-write'])
    page.goto('http://127.0.0.1:18766/')
    page.locator('#password').fill('test-private-password');page.locator('#login button').click();page.locator('#uploadBatch').wait_for()
+   # The material action row and card tools must remain horizontally scrollable at phone width.
+   toolbar=page.locator('#materialsPane > .header > .actions');expect(toolbar).to_be_visible();assert toolbar.evaluate('(e)=>e.scrollWidth>e.clientWidth')
+   toolbar.evaluate('(e)=>{e.scrollLeft=e.scrollWidth}');assert toolbar.evaluate('(e)=>e.scrollLeft')>0;toolbar.evaluate('(e)=>{e.scrollLeft=0}')
+   tools=page.locator('.card .tools').first;expect(tools).to_be_visible();assert tools.evaluate('(e)=>e.scrollWidth>e.clientWidth')
+   tools.evaluate('(e)=>{e.scrollLeft=e.scrollWidth}');assert tools.evaluate('(e)=>e.scrollLeft')>0;tools.evaluate('(e)=>{e.scrollLeft=0}')
+   print('MOBILE TOOLBAR SCROLL PASS: top actions and material card controls are reachable horizontally')
    page.locator('#uploadBatch').click()
    png=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jkBcAAAAASUVORK5CYII=')
    page.locator('dialog input[type=file]').set_input_files([{'name':'test-one.png','mimeType':'image/png','buffer':png},{'name':'test-two.png','mimeType':'image/png','buffer':png}])
