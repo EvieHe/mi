@@ -1,0 +1,22 @@
+name: mi-material-studio
+services:
+  workspace:
+    build: .
+    restart: unless-stopped
+    mem_limit: 384m
+    cpus: 0.5
+    pids_limit: 128
+    environment:
+      MI_USER: "${MI_USER:-mi}"
+      MI_PASSWORD: "${MI_PASSWORD:?Set MI_PASSWORD in private .env}"
+    ports:
+      - "127.0.0.1:${MI_PORT:-8765}:8765"
+    volumes:
+      - mi-data:/data
+    healthcheck:
+      test: ["CMD","python","-c","import urllib.request; urllib.request.urlopen('http://127.0.0.1:8765/healthz', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+volumes:
+  mi-data:

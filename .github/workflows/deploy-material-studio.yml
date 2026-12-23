@@ -1,0 +1,159 @@
+name: Deploy Mi Material Studio
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'material-studio/**'
+      - '.github/workflows/deploy-material-studio.yml'
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: tencent-mi-material-studio
+  cancel-in-progress: false
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    defaults:
+      run:
+        working-directory: material-studio
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify isolated package before release
+        run: |
+          python3 -m py_compile server.py
+          python3 - <<'PY'
+          import json
+          from pathlib import Path
+          a=json.loads(Path('seed.json').read_text())
+          assert len(a)==6 and len({i['id'] for i in a})==6
+          for i in a:
+              assert Path('static/'+i['image'].lstrip('/')).is_file(), i['id']
+          PY
+          docker compose --env-file /dev/null config --quiet
+        env:
+          MI_PASSWORD: preflight-only-not-a-production-secret
+      - name: Test local isolated API and reference images
+        env:
+          MI_USER: mi
+          MI_PASSWORD: preflight-only-not-a-production-secret
+        run: |
+          set -euo pipefail
+          export MI_DB="$RUNNER_TEMP/mi-preflight.sqlite"
+          python3 server.py > "$RUNNER_TEMP/mi-preflight.log" 2>&1 &
+          pid=$!
+          trap 'kill "$pid" 2>/dev/null || true' EXIT
+          for i in {1..20}; do
+            if curl -fsS http://127.0.0.1:8765/healthz; then break; fi
+            sleep 1
+          done
+          python3 - <<'PY'
+          import base64,json,os,urllib.request,urllib.error
+          base='http://127.0.0.1:8765'
+          try: urllib.request.urlopen(base+'/api/items',timeout=5)
+          except urllib.error.HTTPError as e: assert e.code==401
+          else: raise AssertionError('unauthenticated data access')
+          token=base64.b64encode((os.environ['MI_USER']+':'+os.environ['MI_PASSWORD']).encode()).decode()
+          def send(p,data=None):
+              headers={'Authorization':'Basic '+token,'Content-Type':'application/json'}
+              return urllib.request.urlopen(urllib.request.Request(base+p,data=data,headers=headers,method='PUT' if data is not None else 'GET'),timeout=5).read()
+          items=json.loads(send('/api/items'))
+          assert len(items)==6
+          assert len(send('/'))>1000
+          for i in items: assert len(send('/'+i['image'].lstrip('/')))>100
+          items[0]['status']='待生成'
+          send('/api/items',json.dumps(items).encode())
+          assert json.loads(send('/api/items'))[0]['status']=='待生成'
+          print('Seed, browser HTML, authentication, images and state update verified.')
+          PY
+  deploy:
+    needs: verify
+    if: github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    environment: mi-material-studio
+    defaults:
+      run:
+        working-directory: material-studio
+    env:
+      SSH_HOST: ${{ vars.TENCENT_SSH_HOST }}
+      SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.TENCENT_SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_SSH_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify pinned existing SSH authorization
+        shell: bash
+        run: |
+          set -euo pipefail
+          missing=()
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS; do
+            if [[ -z "${!name}" ]]; then missing+=("$name"); fi
+          done
+          if (( ${#missing[@]} )); then
+            printf '::error::Missing mi repository/environment configuration: %s\n' "${missing[*]}"
+            exit 1
+          fi
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%b\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/mi_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-keygen -y -f ~/.ssh/mi_deploy >/dev/null
+          ssh-keygen -F "$SSH_HOST" -f ~/.ssh/known_hosts >/dev/null
+      - name: Deploy only Mi in its dedicated directory
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_cmd=(ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15)
+          target="$SSH_USER@$SSH_HOST"
+          "${ssh_cmd[@]}" "$target" 'set -eu
+            docker compose version >/dev/null
+            d="$HOME/mi-material-studio"
+            test ! -L "$d"
+            if [ -e "$d" ] && [ ! -f "$d/.mi-owned" ]; then
+              echo "Existing unowned directory, refusing to overwrite"; exit 1
+            fi
+            test "$(df -Pk "$HOME" | tail -1 | awk "{print \$4}")" -gt 1048576
+            mkdir -p "$d"; chmod 700 "$d"; touch "$d/.mi-owned"
+            if [ -f "$d/.env" ]; then
+              grep -qx "MI_PORT=8765" "$d/.env" || { echo "Unexpected existing port; stop"; exit 1; }
+            elif ss -ltnH sport = :8765 | grep -q .; then
+              echo "Port already in use, refusing to deploy"; exit 1
+            fi'
+          rsync -az -e "ssh -i $HOME/.ssh/mi_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            Dockerfile .dockerignore compose.yaml deploy.sh server.py seed.json static README.md "$target:mi-material-studio/"
+          "${ssh_cmd[@]}" "$target" 'set -eu
+            cd "$HOME/mi-material-studio"
+            bash deploy.sh
+            docker compose up -d --wait --wait-timeout 90
+            docker compose ps
+            curl -fsS --max-time 5 http://127.0.0.1:8765/healthz'
+      - name: Verify private access, authentication, and reference images
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'cd "$HOME/mi-material-studio" && docker compose exec -T workspace python -' <<'PY'
+          import base64, json, os, urllib.request, urllib.error
+          base='http://127.0.0.1:8765'
+          try: urllib.request.urlopen(base+'/api/items',timeout=5)
+          except urllib.error.HTTPError as e: assert e.code==401
+          else: raise AssertionError('unauthenticated data access')
+          token=base64.b64encode((os.environ['MI_USER']+':'+os.environ['MI_PASSWORD']).encode()).decode()
+          def get(p):
+              return urllib.request.urlopen(urllib.request.Request(base+p,headers={'Authorization':'Basic '+token}),timeout=5).read()
+          assert len(get('/'))>1000
+          items=json.loads(get('/api/items'))
+          assert isinstance(items,list)
+          for i in items:
+              image=i.get('image','')
+              if image.startswith(('ref/','/ref/')): assert len(get('/'+image.lstrip('/')))>100
+          print('Authenticated API, page and local reference images OK; item count:',len(items))
+          PY
+          ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -f -N -L 8765:127.0.0.1:8765 "$SSH_USER@$SSH_HOST"
+          curl -fsS http://127.0.0.1:8765/healthz
+          echo "Private tunnel verified. No public listener, reverse proxy, DNS, or existing service changed."
+      - name: Remove runner SSH material
+        if: always()
+        run: rm -f ~/.ssh/mi_deploy
