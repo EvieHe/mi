@@ -2,7 +2,7 @@ import subprocess, os, tempfile, time, json, urllib.request,urllib.error, http.c
 from pathlib import Path
 root=Path(__file__).parent
 with tempfile.TemporaryDirectory() as t:
-    env=dict(os.environ,MI_DB=t+'/db.sqlite',MI_PASSWORD='oldshort',MI_USER='mi',PORT='18765',MI_ORIGIN='http://127.0.0.1:18765')
+    env=dict(os.environ,MI_MIN_DISK_FREE='0',MI_DB=t+'/db.sqlite',MI_PASSWORD='oldshort',MI_USER='mi',PORT='18765',MI_ORIGIN='http://127.0.0.1:18765')
     base=env['MI_ORIGIN'];p=None
     def start():
         global p
@@ -42,6 +42,17 @@ with tempfile.TemporaryDirectory() as t:
         catalog=json.loads(req('/api/catalog?cover=1&limit=5',cookie=c3)[1]);assert catalog['count']==1 and catalog['items'][0]['id']=='screenshot-test' and 'image' not in catalog['items'][0]
         assert req(catalog['items'][0]['imageRef'],cookie=c3)[1]==png
         assert req('/api/catalog')[0]==401
+        assert req('/api/storage')[0]==401;stats=json.loads(req('/api/storage',cookie=c3)[1]);assert stats['diskTotal']>0 and stats['uploadedImages']==1
+        items.append({'id':'screenshot-duplicate','text':'另一张截图','category':'封面灵感','cover':True,'image':image})
+        assert req('/api/items',items,c3,method='PUT')[0]==200
+        assert req('/api/items/delete',{'ids':['screenshot-test']},c3,origin='https://evil.example')[0]==403
+        assert req('/api/items/delete',{'ids':['screenshot-test']},c3)[0]==200
+        assert req(image,cookie=c3)[0]==200
+        assert req('/api/items',items,c3,method='PUT')[0]==409
+        assert req('/api/items/delete',{'ids':['screenshot-duplicate']},c3)[0]==200
+        assert req(image,cookie=c3)[0]==404
+        assert json.loads(req('/api/catalog?cover=1',cookie=c3)[1])['count']==0
+        print('PASS: private storage metrics, permanent delete, shared-image preservation, orphan cleanup and stale-write rejection')
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401
