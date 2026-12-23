@@ -2,7 +2,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from http.cookies import SimpleCookie, CookieError
 from urllib.parse import urlsplit, unquote, quote, parse_qs
-import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re
+import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil
 from collections import defaultdict, deque
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
@@ -13,6 +13,8 @@ ORIGIN=os.getenv('MI_ORIGIN','https://mi.eviehe.cn')
 COOKIE='__Host-mi_session'
 MIN=12
 DAYS=30*86400
+STORAGE_LIMIT=10*1024**3
+MIN_DISK_FREE=int(os.getenv('MI_MIN_DISK_FREE',str(10*1024**3)))
 ROUNDS=600_000
 AUTH_LOCK=threading.Lock()
 ATTEMPTS=defaultdict(deque)
@@ -29,6 +31,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
         c.execute('INSERT OR IGNORE INTO storage VALUES (1, ?)',((ROOT/'seed.json').read_text(encoding='utf8'),))
         c.execute('CREATE TABLE IF NOT EXISTS mi_auth (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL, must_change INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, remembered INTEGER NOT NULL)')
         if not c.execute('SELECT 1 FROM mi_auth WHERE id=1').fetchone():
@@ -108,6 +111,12 @@ class Handler(BaseHTTPRequestHandler):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
         if not self.require():return
+        if path=='/api/storage':
+            disk=shutil.disk_usage(DB.parent)
+            with db() as c:
+                page=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
+                count,image_bytes=c.execute('SELECT count(*),coalesce(sum(length(image)),0) FROM mi_images').fetchone()
+            return self.reply(200,{'diskTotal':disk.total,'diskAvailable':disk.free,'dbAllocated':pages*page,'dbUsed':(pages-free)*page,'dbReusable':free*page,'uploadedImages':count,'uploadedBytes':image_bytes,'quota':STORAGE_LIMIT})
         if path=='/api/catalog':
             with db() as c: items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
             params=parse_qs(urlsplit(self.path).query)
@@ -161,12 +170,31 @@ class Handler(BaseHTTPRequestHandler):
             key=hashlib.sha256(data).hexdigest()
             with AUTH_LOCK:
                 if not self.require():return
-                with db() as c:c.execute('INSERT OR IGNORE INTO mi_images VALUES (?,?,?)',(key,mime,data))
+                with db() as c:
+                    if not c.execute('SELECT 1 FROM mi_images WHERE id=?',(key,)).fetchone():
+                        page=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
+                        if (pages-free)*page+n>STORAGE_LIMIT or shutil.disk_usage(DB.parent).free-n<MIN_DISK_FREE:return self.error(507,'素材库空间不足，请删除不需要的截图后再上传')
+                        c.execute('INSERT INTO mi_images VALUES (?,?,?)',(key,mime,data))
             return self.reply(200,{'image':'/api/images/'+key})
-        try:data=self.payload(8192)
+        try:data=self.payload(65536 if path=='/api/items/delete' else 8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
+            if path=='/api/items/delete':
+                if not self.require():return
+                ids=data.get('ids')
+                if not isinstance(ids,list) or not ids or len(ids)>500 or any(not isinstance(i,str) or not i or len(i)>128 for i in ids):return self.error(400,'请选择要删除的素材')
+                wanted=set(ids)
+                with db() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+                    removed=[i for i in items if i['id'] in wanted];remaining=[i for i in items if i['id'] not in wanted]
+                    c.executemany('INSERT OR IGNORE INTO mi_deleted VALUES (?,?)',[(i['id'],int(time.time())) for i in removed])
+                    c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(remaining,ensure_ascii=False),))
+                    used={i.get('image') for i in remaining if isinstance(i.get('image'),str)}
+                    keys={i.get('image','').rsplit('/',1)[-1] for i in removed if isinstance(i.get('image'),str) and i['image'] not in used and re.fullmatch('/api/images/[a-f0-9]{64}',i['image'])}
+                    c.executemany('DELETE FROM mi_images WHERE id=?',[(k,) for k in keys])
+                return self.reply(200,{'ok':True,'deleted':len(removed),'items':remaining})
             if path=='/api/auth/login':
                 username=data.get('username');p=data.get('password');remember=data.get('remember') is True
                 if not isinstance(username,str) or len(username)>128 or not password_ok(p):return self.error(400,'请输入用户名和密码')
@@ -208,7 +236,10 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,UnicodeError):return self.error(400,'invalid payload')
         with AUTH_LOCK:
             if not self.require():return
-            with db() as c:c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(data,ensure_ascii=False),))
+            with db() as c:
+                deleted={row[0] for row in c.execute('SELECT id FROM mi_deleted')}
+                if any(i['id'] in deleted for i in data):return self.error(409,'有素材已在其他设备删除，请刷新后再操作')
+                c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(data,ensure_ascii=False),))
         return self.reply(200,{'ok':True})
     def log_message(self,format,*args): print(self.address_string(),format%args,flush=True)
 
