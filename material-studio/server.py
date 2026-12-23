@@ -1,8 +1,8 @@
 from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from http.cookies import SimpleCookie, CookieError
-from urllib.parse import urlsplit, unquote
-import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time
+from urllib.parse import urlsplit, unquote, quote, parse_qs
+import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re
 from collections import defaultdict, deque
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
@@ -29,6 +29,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
         c.execute('INSERT OR IGNORE INTO storage VALUES (1, ?)',((ROOT/'seed.json').read_text(encoding='utf8'),))
         c.execute('CREATE TABLE IF NOT EXISTS mi_auth (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL, must_change INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, remembered INTEGER NOT NULL)')
         if not c.execute('SELECT 1 FROM mi_auth WHERE id=1').fetchone():
             p=os.getenv('MI_PASSWORD','')
@@ -107,6 +108,40 @@ class Handler(BaseHTTPRequestHandler):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
         if not self.require():return
+        if path=='/api/catalog':
+            with db() as c: items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+            params=parse_qs(urlsplit(self.path).query)
+            try: offset=max(0,int(params.get('offset',['0'])[0]));limit=max(1,min(5000,int(params.get('limit',['50'])[0])))
+            except ValueError:return self.error(400,'invalid pagination')
+            category=params.get('category',[''])[0];status=params.get('status',[''])[0];cover=params.get('cover',[''])[0]
+            items=[i for i in items if (not category or i.get('category')==category) and (not status or i.get('status')==status) and (cover!='1' or i.get('cover') is True)]
+            total=len(items)
+            fields=('id','text','category','status','cover','tags','notes','title','author','likes','saves','followers','created','source')
+            rows=[]
+            for i in items[offset:offset+limit]:
+                row={k:i[k] for k in fields if k in i and i[k] not in (None,'',[])}
+                row['hasImage']=bool(i.get('image'));row['imageRef']='/api/catalog/image/'+quote(i['id'],safe='') if i.get('image') else None;rows.append(row)
+            return self.reply(200,{'version':1,'count':total,'offset':offset,'nextOffset':offset+len(rows) if offset+len(rows)<total else None,'items':rows})
+        if path.startswith('/api/catalog/image/'):
+            item_id=path[len('/api/catalog/image/'):]
+            with db() as c: items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+            image=next((i.get('image','') for i in items if i.get('id')==item_id),'')
+            if not isinstance(image,str):return self.error(404,'not found')
+            if image.startswith('ref/'):return self.file(image)
+            if image.startswith('data:image/'):
+                try:
+                    head,raw=image.split(',',1);mime=head[5:].split(';',1)[0]
+                    if mime not in ('image/jpeg','image/png','image/webp','image/gif'):raise ValueError()
+                    return self.send(200,base64.b64decode(raw,validate=True),mime)
+                except (ValueError,TypeError):return self.error(404,'not found')
+            if image.startswith('/api/images/'):path=image
+            else:return self.error(404,'not found')
+        if path.startswith('/api/images/'):
+            key=path.rsplit('/',1)[-1]
+            if not re.fullmatch('[a-f0-9]{64}',key):return self.error(404,'not found')
+            with db() as c: row=c.execute('SELECT mime,image FROM mi_images WHERE id=?',(key,)).fetchone()
+            if not row:return self.error(404,'not found')
+            return self.send(200,row[1],row[0])
         if path=='/api/items':
             with db() as c:payload=c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0]
             return self.send(200,payload.encode())
@@ -114,6 +149,20 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path=urlsplit(self.path).path
         if not self.same_origin():return self.error(403,'请求来源不正确')
+        if path=='/api/images':
+            if not self.require():return
+            try:
+                n=int(self.headers.get('Content-Length','0'));mime=self.headers.get_content_type()
+                if n<10 or n>8*1024*1024:raise ValueError()
+                data=self.rfile.read(n)
+                valid=(mime=='image/png' and data.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and data.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and data[:4]==b'RIFF' and data[8:12]==b'WEBP') or (mime=='image/gif' and data[:6] in (b'GIF87a',b'GIF89a'))
+                if len(data)!=n or not valid:raise ValueError()
+            except (ValueError,TypeError):return self.error(400,'请选择 PNG、JPEG、WebP 或 GIF 图片，单张不超过 8MB')
+            key=hashlib.sha256(data).hexdigest()
+            with AUTH_LOCK:
+                if not self.require():return
+                with db() as c:c.execute('INSERT OR IGNORE INTO mi_images VALUES (?,?,?)',(key,mime,data))
+            return self.reply(200,{'image':'/api/images/'+key})
         try:data=self.payload(8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
