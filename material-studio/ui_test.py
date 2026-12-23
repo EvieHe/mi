@@ -11,7 +11,7 @@ with tempfile.TemporaryDirectory() as d:
    except Exception:time.sleep(.1)
   with sync_playwright() as pw:
    browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox'])
-   page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True)
+   page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,permissions=['clipboard-read','clipboard-write'])
    page.goto('http://127.0.0.1:18766/')
    page.locator('#password').fill('test-private-password');page.locator('#login button').click();page.locator('#uploadBatch').wait_for()
    page.locator('#uploadBatch').click()
@@ -28,6 +28,13 @@ with tempfile.TemporaryDirectory() as d:
    page.locator('#selectMode').click();page.locator('#selectAll').click();page.locator('#bulkDelete').click();page.locator('#bulk').wait_for(state='hidden');assert page.locator('.card').count()==0
    page.reload();page.locator('#uploadBatch').wait_for();assert page.locator('.card').count()==6
    expect(page.locator('#storageInfo')).to_contain_text('素材库已用',timeout=10000)
-   print('MOBILE UI PASS: login, multi-file selection, custom category, cover flag, single/batch delete and storage metrics')
+   page.locator('#postsTab').click();page.locator('#newPost').click();page.locator('dialog input.field').first.fill('测试成品帖子');page.locator('dialog textarea').fill('测试发布正文');page.locator('dialog input.field').nth(1).fill('小橘猫,封面');page.locator('dialog input[type=file]').set_input_files([{'name':'post-one.png','mimeType':'image/png','buffer':png},{'name':'post-two.png','mimeType':'image/png','buffer':png}]);page.get_by_role('button',name='保存帖子').click();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
+   with page.expect_download() as result:page.get_by_role('link',name='下载全部图片').click()
+   import zipfile
+   with zipfile.ZipFile(result.value.path()) as z:assert z.namelist()==['01.png','02.png','caption.txt']
+   page.get_by_role('button',name='复制文案').click();expect(page.locator('#toast')).to_contain_text('已复制整篇文案')
+   page.reload();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
+   page.get_by_role('button',name='查看详情').click();page.get_by_role('button',name='删除成品').click();page.locator('.post-card').wait_for(state='detached')
+   print('MOBILE UI PASS: batch screenshot, delete, storage, grouped post upload, ZIP download, copy caption and persistence')
    browser.close()
  finally:p.terminate();p.wait()
