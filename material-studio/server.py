@@ -2,7 +2,7 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from http.cookies import SimpleCookie, CookieError
 from urllib.parse import urlsplit, unquote, quote, parse_qs
-import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil
+import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil, tempfile, zipfile, uuid
 from collections import defaultdict, deque
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
@@ -33,12 +33,45 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS mi_auth (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL, must_change INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_ingest_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, remembered INTEGER NOT NULL)')
         if not c.execute('SELECT 1 FROM mi_auth WHERE id=1').fetchone():
             p=os.getenv('MI_PASSWORD','')
             if not password_ok(p): raise SystemExit('Set a nonempty private bootstrap password.')
             salt=secrets.token_bytes(24)
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
+
+def image_valid(mime,data):
+    return (mime=='image/png' and data.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and data.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and data[:4]==b'RIFF' and data[8:12]==b'WEBP') or (mime=='image/gif' and data[:6] in (b'GIF87a',b'GIF89a'))
+def write_image(c,mime,data):
+    if not 10<=len(data)<=8*1024*1024 or not image_valid(mime,data):raise ValueError('图片格式或大小不正确')
+    key=hashlib.sha256(data).hexdigest()
+    if not c.execute('SELECT 1 FROM mi_images WHERE id=?',(key,)).fetchone():
+        page=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
+        if (pages-free)*page+len(data)>STORAGE_LIMIT or shutil.disk_usage(DB.parent).free-len(data)<MIN_DISK_FREE:raise OSError('素材库空间不足，请删除不需要的素材后再上传')
+        c.execute('INSERT INTO mi_images VALUES (?,?,?)',(key,mime,data))
+    return '/api/images/'+key
+def used_images(c,items=None):
+    if items is None:items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+    used={i.get('image') for i in items if isinstance(i.get('image'),str)}
+    for (payload,) in c.execute('SELECT payload FROM mi_posts'):
+        used.update(json.loads(payload).get('images',[]))
+    return used
+def gc_images(c,images,items=None):
+    used=used_images(c,items)
+    keys={i.rsplit('/',1)[-1] for i in images if isinstance(i,str) and i not in used and re.fullmatch('/api/images/[a-f0-9]{64}',i)}
+    c.executemany('DELETE FROM mi_images WHERE id=?',[(k,) for k in keys])
+def post_fields(data):
+    title=data.get('title','');body=data.get('body','');tags=data.get('tags',[])
+    if not isinstance(title,str) or not 1<=len(title.strip())<=200 or not isinstance(body,str) or len(body)>12000 or not isinstance(tags,list) or len(tags)>30 or any(not isinstance(t,str) or len(t)>100 for t in tags):raise ValueError('请填写帖子标题，检查正文及标签长度')
+    return {'title':title.strip(),'body':body,'tags':[t.strip().lstrip('#') for t in tags if t.strip()]}
+def save_post(c,fields,images,post_id=None):
+    if not isinstance(images,list) or not 1<=len(images)<=30 or any(not isinstance(x,str) or not re.fullmatch('/api/images/[a-f0-9]{64}',x) for x in images):raise ValueError('每条帖子请选择1—30张图片')
+    if any(not c.execute('SELECT 1 FROM mi_images WHERE id=?',(x.rsplit('/',1)[-1],)).fetchone() for x in images):raise ValueError('图片不存在，请重新上传')
+    created=int(time.time());item=dict(fields,id=post_id or str(uuid.uuid4()),images=images,created=created)
+    c.execute('INSERT INTO mi_posts VALUES (?,?,?)',(item['id'],json.dumps(item,ensure_ascii=False),created))
+    return item
 
 class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,mime='application/json; charset=utf-8',cookie=None):
@@ -111,6 +144,27 @@ class Handler(BaseHTTPRequestHandler):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
         if not self.require():return
+        if path=='/api/posts':
+            with db() as c: posts=[json.loads(row[0]) for row in c.execute('SELECT payload FROM mi_posts ORDER BY created DESC,rowid DESC LIMIT 5000')]
+            return self.reply(200,{'items':posts})
+        if path.startswith('/api/posts/') and path.endswith('/download'):
+            post_id=path[len('/api/posts/'):-len('/download')]
+            if not re.fullmatch('[a-f0-9-]{36}',post_id):return self.error(404,'not found')
+            with db() as c:
+                row=c.execute('SELECT payload FROM mi_posts WHERE id=?',(post_id,)).fetchone()
+                if not row:return self.error(404,'not found')
+                post=json.loads(row[0])
+                with tempfile.TemporaryFile() as tmp:
+                    with zipfile.ZipFile(tmp,'w',compression=zipfile.ZIP_STORED) as archive:
+                        for n,path in enumerate(post['images'],1):
+                            img=c.execute('SELECT mime,image FROM mi_images WHERE id=?',(path.rsplit('/',1)[-1],)).fetchone()
+                            if not img:return self.error(404,'帖子图片缺失')
+                            ext={'image/jpeg':'jpg','image/png':'png','image/webp':'webp','image/gif':'gif'}.get(img[0],'img')
+                            archive.writestr(f'{n:02d}.{ext}',img[1])
+                        archive.writestr('caption.txt',post['title']+'\n\n'+post['body']+'\n\n'+' '.join('#'+t for t in post['tags']))
+                    size=tmp.tell();tmp.seek(0)
+                    self.send_response(200);self.send_header('Content-Type','application/zip');self.send_header('Content-Length',str(size));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Disposition','attachment; filename="mi-post-'+post_id+'.zip"');self.end_headers();shutil.copyfileobj(tmp,self.wfile,65536)
+            return
         if path=='/api/storage':
             disk=shutil.disk_usage(DB.parent)
             with db() as c:
@@ -155,8 +209,47 @@ class Handler(BaseHTTPRequestHandler):
             with db() as c:payload=c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0]
             return self.send(200,payload.encode())
         return self.file(path.lstrip('/'))
+    def agent_post(self):
+        header=self.headers.get('Authorization','');match=re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})',header)
+        if not match:return self.error(401,'需要专用上传授权')
+        key=digest(match.group(1));now=int(time.time())
+        with db() as c:
+            if not c.execute('SELECT 1 FROM mi_ingest_tokens WHERE token_hash=? AND expires>?',(key,now)).fetchone():return self.error(401,'上传授权无效或过期')
+        try:
+            size=int(self.headers.get('Content-Length','0'))
+            if self.headers.get_content_type()!='application/zip' or not 10<=size<=128*1024*1024:raise ValueError('上传包必须是128MB以内的ZIP')
+            if shutil.disk_usage(DB.parent).free-size<MIN_DISK_FREE:raise OSError('服务器空间不足')
+            with tempfile.TemporaryFile(dir=DB.parent) as tmp:
+                left=size
+                while left:
+                    block=self.rfile.read(min(65536,left))
+                    if not block:raise ValueError('上传包不完整')
+                    tmp.write(block);left-=len(block)
+                tmp.seek(0)
+                with zipfile.ZipFile(tmp) as z:
+                    infos=z.infolist();names=[i.filename for i in infos]
+                    if len(infos)>31 or len(names)!=len(set(names)) or 'post.json' not in names or z.getinfo('post.json').file_size>65536:raise ValueError('上传包结构不正确')
+                    manifest=json.loads(z.read('post.json'));fields=post_fields(manifest)
+                    files=manifest.get('images')
+                    if not isinstance(files,list) or not 1<=len(files)<=30 or any(not isinstance(f,str) or not re.fullmatch(r'[A-Za-z0-9_-]+\.(png|jpe?g|webp|gif)',f,re.I) for f in files) or set(names)!=set(files)|{'post.json'}:raise ValueError('图片文件列表不正确')
+                    with AUTH_LOCK, db() as c:
+                        c.execute('BEGIN IMMEDIATE')
+                        if not c.execute('SELECT 1 FROM mi_ingest_tokens WHERE token_hash=? AND expires>?',(key,int(time.time()))).fetchone():return self.error(401,'上传授权无效或过期')
+                        images=[]
+                        for f in files:
+                            info=z.getinfo(f)
+                            if not 10<=info.file_size<=8*1024*1024:raise ValueError('单张图片超过8MB或文件无效')
+                            mime={'.png':'image/png','.jpg':'image/jpeg','.jpeg':'image/jpeg','.webp':'image/webp','.gif':'image/gif'}[Path(f.lower()).suffix]
+                            with z.open(info) as file:data=file.read(8*1024*1024+1)
+                            images.append(write_image(c,mime,data))
+                        post=save_post(c,fields,images)
+                        c.execute('DELETE FROM mi_ingest_tokens WHERE token_hash=?',(key,))
+                    return self.reply(201,{'ok':True,'id':post['id'],'count':len(images)})
+        except (zipfile.BadZipFile,ValueError,TypeError,KeyError,UnicodeError,RuntimeError,AttributeError):return self.error(400,'上传包或图片无效，请检查清单及格式')
+        except OSError:return self.error(507,'服务器空间不足')
     def do_POST(self):
         path=urlsplit(self.path).path
+        if path=='/api/agent/posts':return self.agent_post()
         if not self.same_origin():return self.error(403,'请求来源不正确')
         if path=='/api/images':
             if not self.require():return
@@ -167,19 +260,33 @@ class Handler(BaseHTTPRequestHandler):
                 valid=(mime=='image/png' and data.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and data.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and data[:4]==b'RIFF' and data[8:12]==b'WEBP') or (mime=='image/gif' and data[:6] in (b'GIF87a',b'GIF89a'))
                 if len(data)!=n or not valid:raise ValueError()
             except (ValueError,TypeError):return self.error(400,'请选择 PNG、JPEG、WebP 或 GIF 图片，单张不超过 8MB')
-            key=hashlib.sha256(data).hexdigest()
             with AUTH_LOCK:
                 if not self.require():return
-                with db() as c:
-                    if not c.execute('SELECT 1 FROM mi_images WHERE id=?',(key,)).fetchone():
-                        page=c.execute('PRAGMA page_size').fetchone()[0];pages=c.execute('PRAGMA page_count').fetchone()[0];free=c.execute('PRAGMA freelist_count').fetchone()[0]
-                        if (pages-free)*page+n>STORAGE_LIMIT or shutil.disk_usage(DB.parent).free-n<MIN_DISK_FREE:return self.error(507,'素材库空间不足，请删除不需要的截图后再上传')
-                        c.execute('INSERT INTO mi_images VALUES (?,?,?)',(key,mime,data))
-            return self.reply(200,{'image':'/api/images/'+key})
-        try:data=self.payload(65536 if path=='/api/items/delete' else 8192)
+                try:
+                    with db() as c:image=write_image(c,mime,data)
+                except OSError as e:return self.error(507,str(e))
+                except ValueError as e:return self.error(400,str(e))
+            return self.reply(200,{'image':image})
+        try:data=self.payload(65536 if path in ('/api/items/delete','/api/posts') else 8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
+            if path=='/api/posts':
+                if not self.require():return
+                try:
+                    with db() as c:post=save_post(c,post_fields(data),data.get('images'))
+                except ValueError as e:return self.error(400,str(e))
+                return self.reply(201,{'ok':True,'item':post})
+            if path=='/api/posts/delete':
+                if not self.require():return
+                post_id=data.get('id')
+                if not isinstance(post_id,str):return self.error(400,'请选择帖子')
+                with db() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    row=c.execute('SELECT payload FROM mi_posts WHERE id=?',(post_id,)).fetchone()
+                    if not row:return self.error(404,'帖子不存在')
+                    post=json.loads(row[0]);c.execute('DELETE FROM mi_posts WHERE id=?',(post_id,));gc_images(c,post['images'])
+                return self.reply(200,{'ok':True})
             if path=='/api/items/delete':
                 if not self.require():return
                 ids=data.get('ids')
@@ -191,9 +298,7 @@ class Handler(BaseHTTPRequestHandler):
                     removed=[i for i in items if i['id'] in wanted];remaining=[i for i in items if i['id'] not in wanted]
                     c.executemany('INSERT OR IGNORE INTO mi_deleted VALUES (?,?)',[(i['id'],int(time.time())) for i in removed])
                     c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(remaining,ensure_ascii=False),))
-                    used={i.get('image') for i in remaining if isinstance(i.get('image'),str)}
-                    keys={i.get('image','').rsplit('/',1)[-1] for i in removed if isinstance(i.get('image'),str) and i['image'] not in used and re.fullmatch('/api/images/[a-f0-9]{64}',i['image'])}
-                    c.executemany('DELETE FROM mi_images WHERE id=?',[(k,) for k in keys])
+                    gc_images(c,[i.get('image') for i in removed],remaining)
                 return self.reply(200,{'ok':True,'deleted':len(removed),'items':remaining})
             if path=='/api/auth/login':
                 username=data.get('username');p=data.get('password');remember=data.get('remember') is True
