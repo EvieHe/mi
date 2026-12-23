@@ -1,4 +1,4 @@
-import subprocess, os, tempfile, time, json, urllib.request,urllib.error, http.cookies,sys,base64
+import subprocess, os, tempfile, time, json, urllib.request,urllib.error, http.cookies,sys,base64,io,zipfile,sqlite3,hashlib,secrets
 from pathlib import Path
 root=Path(__file__).parent
 with tempfile.TemporaryDirectory() as t:
@@ -53,6 +53,36 @@ with tempfile.TemporaryDirectory() as t:
         assert req(image,cookie=c3)[0]==404
         assert json.loads(req('/api/catalog?cover=1',cookie=c3)[1])['count']==0
         print('PASS: private storage metrics, permanent delete, shared-image preservation, orphan cleanup and stale-write rejection')
+        # Browser-created post and image-group ZIP.
+        raw=urllib.request.Request(base+'/api/images',data=png,headers={'Content-Type':'image/png','Origin':base,'X-Mi-Request':'1','Cookie':c3})
+        with urllib.request.urlopen(raw) as rr: image=json.loads(rr.read())['image']
+        r=req('/api/posts',{'title':'测试帖子','body':'原创正文','tags':['咪','素材'],'images':[image,image]},c3);assert r[0]==201;post=json.loads(r[1])['item']
+        assert req('/api/posts')[0]==401 and req('/api/posts/'+post['id']+'/download')[0]==401
+        archive=req('/api/posts/'+post['id']+'/download',cookie=c3);assert archive[0]==200
+        with zipfile.ZipFile(io.BytesIO(archive[1])) as z:
+            assert z.namelist()==['01.png','02.png','caption.txt'] and z.read('01.png')==png and '原创正文' in z.read('caption.txt').decode()
+        remaining=json.loads(req('/api/items',cookie=c3)[1]);remaining.append({'id':'same-post-image','text':'共享图','image':image})
+        assert req('/api/items',remaining,c3,method='PUT')[0]==200
+        assert req('/api/items/delete',{'ids':['same-post-image']},c3)[0]==200 and req(image,cookie=c3)[0]==200
+        assert req('/api/posts/delete',{'id':post['id']},c3)[0]==200 and req(image,cookie=c3)[0]==404
+        # A single-use scoped agent ZIP ingest, authorized outside the app by the server owner.
+        token=secrets.token_urlsafe(32)
+        with sqlite3.connect(env['MI_DB']) as c:c.execute('INSERT INTO mi_ingest_tokens VALUES (?,?)',(hashlib.sha256(token.encode()).hexdigest(),int(time.time())+900))
+        buf=io.BytesIO()
+        with zipfile.ZipFile(buf,'w') as z:
+            z.writestr('post.json',json.dumps({'title':'自动上传测试','body':'成品正文','tags':['测试'],'images':['01.png']}));z.writestr('01.png',png)
+        def agent(t):
+            r=urllib.request.Request(base+'/api/agent/posts',data=buf.getvalue(),headers={'Authorization':'Bearer '+t,'Content-Type':'application/zip'})
+            try:resp=urllib.request.urlopen(r,timeout=10)
+            except urllib.error.HTTPError as e:resp=e
+            return resp.code,json.loads(resp.read())
+        assert agent('bad')[0]==401
+        code,record=agent(token);assert code==201 and record['count']==1
+        assert agent(token)[0]==401
+        assert any(i['id']==record['id'] for i in json.loads(req('/api/posts',cookie=c3)[1])['items'])
+        assert req('/api/posts/delete',{'id':record['id']},c3)[0]==200
+        print('PASS: grouped posts, authenticated ZIP download, shared-image cleanup and one-time agent ingest')
+
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401
