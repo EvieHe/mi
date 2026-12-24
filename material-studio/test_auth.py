@@ -139,7 +139,8 @@ with tempfile.TemporaryDirectory() as t:
         b={'id':str(uuid.uuid4()),'title':'agent 2','rows':[{'text':'upload','imageUpload':{'mime':'image/png','base64':base64.b64encode(png).decode()}}]}
         result=ar('/api/agent/reviews',{'items':[a,b]},token);assert result[0]==200,result
         aa,bb=json.loads(result[1])['items']
-        assert aa['rows'][0]['image'].startswith('/api/images/')
+        assert aa['rows'][0]['image'].startswith('/api/images/') and aa['rows'][0]['materialId']==ref['id']
+        assert next(i for i in json.loads(req('/api/items',cookie=c3)[1]) if i['id']==ref['id']).get('status')!='adopted'
         assert ar('/api/agent/reviews/image/'+bb['rows'][0]['image'].rsplit('/',1)[1],token=token)[1]==png
         assert req(aa['rows'][0]['image'],cookie=c3)[0]==200
         cnew={'id':str(uuid.uuid4()),'title':'rollback','rows':[{'text':'x'}]}
@@ -175,6 +176,29 @@ with tempfile.TemporaryDirectory() as t:
         print('PASS: review copy options, append-only Agent patches, user selection preservation and submitted protection')
         updated['submit']=True
         assert ar('/api/agent/reviews',{'items':[updated]},token)[0]==409
+        # Human submission promotes linked rows, never discarded rows; generation state is not downgraded.
+        catalog_before=json.loads(req('/api/items',cookie=c3)[1])
+        other=[i for i in catalog_before if i['id']!=ref['id']]
+        discarded,generated,legacy=other[:3]
+        assert req('/api/items/mark',{'id':generated['id'],'status':'done'},c3)[0]==200
+        updated['rows'] += [{'text':'弃用','status':'discard','materialId':discarded['id']},{'text':'已生成','status':'adopt','materialId':generated['id']}]
+        approved=json.loads(req('/api/reviews',updated,c3)[1])['item']
+        assert approved['status']=='submitted' and approved['final']['rows'][0]['materialId']==ref['id']
+        state={i['id']:i.get('status') for i in json.loads(req('/api/items',cookie=c3)[1])}
+        assert state[ref['id']]=='adopted' and state[generated['id']]=='done' and state[discarded['id']]==discarded.get('status')
+        assert json.loads(ar('/api/agent/catalog?status=adopted',token=token)[1])['count']>=1
+        # Simulate a legacy approved review where materialId was stripped by the old server.
+        oldreview={'id':str(uuid.uuid4()),'title':'历史审核','rows':[{'text':'旧稿已采用','materialId':legacy['id']}]}
+        oldreview=json.loads(req('/api/reviews',dict(oldreview,submit=True),c3)[1])['item']
+        with sqlite3.connect(env['MI_DB']) as conn:
+            for r in oldreview['rows']+oldreview['final']['rows']:r.pop('materialId',None)
+            conn.execute('UPDATE mi_reviews SET payload=? WHERE id=?',(json.dumps(oldreview),oldreview['id']))
+            raw=json.loads(conn.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+            next(i for i in raw if i['id']==legacy['id'])['status']='pending'
+            conn.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(raw),))
+        p.terminate();p.wait();start()
+        assert next(i for i in json.loads(req('/api/items',cookie=c3)[1]) if i['id']==legacy['id'])['status']=='adopted'
+        print('PASS: approved material status, discarded preservation, generated protection and legacy backfill')
         assert req('/api/review-token',{'revoke':True},c3)[0]==200
         assert ar('/api/agent/reviews',token=token)[0]==401
         print('PASS: scoped agent batch reads/writes, library original, inline thumbnail, atomic rollback, image patch, decision protection, token revocation')

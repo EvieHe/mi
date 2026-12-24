@@ -44,6 +44,7 @@ def init():
             if not password_ok(p): raise SystemExit('Set a nonempty private bootstrap password.')
             salt=secrets.token_bytes(24)
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
+        sync_adopted_materials(c)
 
 def legacy_ref(item):
     image=item.get('image')
@@ -94,6 +95,57 @@ def save_post(c,fields,images,post_id=None):
 
 class ReviewConflict(ValueError): pass
 
+def material_image_ref(item):
+    """Fingerprint original bytes for old reviews that saved only a copied image."""
+    image=item.get('image','')
+    if not isinstance(image,str):return None
+    if re.fullmatch(r'/api/images/[a-f0-9]{64}',image):return image
+    try:
+        if image.startswith('data:image/'):raw=base64.b64decode(image.split(',',1)[1],validate=True)
+        elif image.startswith('ref/'):
+            path=(STATIC/image).resolve()
+            if STATIC not in path.parents or not path.is_file():return None
+            raw=path.read_bytes()
+        else:return None
+        return '/api/images/'+hashlib.sha256(raw).hexdigest()
+    except (ValueError,IndexError,OSError):return None
+
+def sync_adopted_materials(c,final_rows=None):
+    """Only approved retained candidates count. Old references must uniquely match."""
+    if final_rows is None:
+        final_rows=[r for (raw,) in c.execute('SELECT payload FROM mi_reviews')
+                    for d in [json.loads(raw)] if d.get('status')=='submitted'
+                    for r in d.get('final',{}).get('rows',[])]
+    rows=[r for r in final_rows if r.get('status')=='adopt']
+    if not rows:return 0
+    items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+    by_id={i['id']:i for i in items}
+    unknown=[r for r in rows if not r.get('materialId')]
+    by_image=defaultdict(list);by_text_source=defaultdict(list)
+    if unknown:
+        for i in items:
+            ref=material_image_ref(i)
+            if ref:by_image[ref].append(i['id'])
+            if i.get('text') and i.get('url'):by_text_source[(i['text'].strip(),i['url'])].append(i['id'])
+    selected=set()
+    for r in rows:
+        mid=r.get('materialId')
+        if mid:
+            if mid in by_id:selected.add(mid)
+            continue
+        # Identical image bytes or exact original text + source URL; never fuzzy match.
+        matches=by_image.get(r.get('image'),[])
+        source_matches=by_text_source.get((r.get('text','').strip(),r.get('source','')),[])
+        if len(matches)==1 and (not source_matches or matches[0] in source_matches):selected.add(matches[0])
+        elif len(source_matches)==1 and (not matches or source_matches[0] in matches):selected.add(source_matches[0])
+    changed=0
+    for mid in selected:
+        i=by_id[mid]
+        if i.get('status') not in ('adopted','done'):
+            i['status']='adopted';changed+=1
+    if changed:c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(items,ensure_ascii=False),))
+    return changed
+
 def review_image(c,row):
     # Only local images or explicitly selected library material; no remote URL fetch.
     value=row.get('image','')
@@ -109,7 +161,7 @@ def review_image(c,row):
         except (ValueError,TypeError):raise ValueError('图片编码错误')
         if len(data)>512*1024:raise ValueError('审核小图限制512KB')
         return write_image(c,mime,data)
-    if material:
+    if material and not value:
         items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
         item=next((i for i in items if i['id']==material),None)
         if not item:raise ValueError('原图素材不存在')
@@ -165,6 +217,8 @@ def save_review(c,data,agent=False):
     if agent and (submit or (old and old.get('status')=='submitted')):raise ReviewConflict('Agent 不能提交或覆盖最终稿')
     if not current and c.execute('SELECT count(*) FROM mi_reviews').fetchone()[0]>=500:raise ValueError('稿件数量已达上限')
     clean=[]
+    existing_ids=None
+    old_links={r.get('materialId') for r in old.get('rows',[])}
     for row in rows:
         if not isinstance(row,dict):raise ValueError('文案格式错误')
         text=row.get('text',''); visual=row.get('visual',''); source=row.get('source',''); status=row.get('status','pending')
@@ -175,6 +229,12 @@ def save_review(c,data,agent=False):
         # Pending Agent candidates are retained by default; only an authenticated human save confirms adoption.
         if not agent and status=='pending':status='adopt'
         item={'text':text,'visual':visual,'source':source,'status':status}
+        mid=row.get('materialId','')
+        if mid:
+            if not isinstance(mid,str) or len(mid)>128:raise ValueError('素材编号无效')
+            if existing_ids is None:existing_ids={i['id'] for i in json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])}
+            if mid not in existing_ids and mid not in old_links:raise ValueError('原图素材不存在')
+            item['materialId']=mid
         image=review_image(c,row)
         if image:item['image']=image
         clean.append(item)
@@ -193,6 +253,7 @@ def save_review(c,data,agent=False):
         if clean[cover]['status']!='adopt':raise ValueError('提交的首图必须已采用')
         ordered=[clean[cover]]+[r for i,r in enumerate(clean) if i!=cover and r['status']=='adopt']
         item['final']={'title':title,'body':body,'tags':tags,'rows':ordered,'coverIndex':0,'coverSourceIndex':cover,'approvalNotes':notes}
+        sync_adopted_materials(c,item['final']['rows'])
     elif old.get('final'):item['final']=old['final']
     c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
     return item
@@ -300,6 +361,7 @@ class Handler(BaseHTTPRequestHandler):
                             image=review_image(c,patch)
                             if not image:raise ValueError('请选择原图')
                             item['rows'][idx]['image']=image
+                            if patch.get('materialId') and not item['rows'][idx].get('materialId'):item['rows'][idx]['materialId']=patch['materialId']
                         item['revision']+=1;item['updated']=int(time.time())
                         c.execute('UPDATE mi_reviews SET payload=?,updated=? WHERE id=?',(json.dumps(item,ensure_ascii=False),item['updated'],item['id']))
                         items.append(item)
@@ -522,7 +584,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not self.require():return
                 item_id=data.get('id')
                 if not isinstance(item_id,str) or not item_id or len(item_id)>128 or not set(data)<= {'id','status','cover'} or not ({'status','cover'} & set(data)):return self.error(400,'请选择素材及标记')
-                if 'status' in data and data['status'] not in ('pending','favorite','queue','done','skip'):return self.error(400,'状态不正确')
+                if 'status' in data and data['status'] not in ('pending','favorite','queue','adopted','done','skip'):return self.error(400,'状态不正确')
                 if 'cover' in data and not isinstance(data['cover'],bool):return self.error(400,'封面标记不正确')
                 with db() as c:
                     c.execute('BEGIN IMMEDIATE')
