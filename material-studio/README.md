@@ -58,3 +58,6 @@ Agent 专用令牌不允许改人工审核决定、提交最终稿、删除素�
 
 ### 首图与审批意见
 用户可选择未丢弃的候选为首图，允许取消选择。草稿 `coverIndex` 为原审核表中从 0 开始的行号或 null，`approvalNotes` 是整篇稿件的人工审批意见（最多 10000 字符）。提交时，首图必须采用；未指定时默认第一条采用文案。最终稿 `final.rows` 将首图排到第一条，其余采用文案维持原顺序，`final.coverIndex` 为 0，`final.coverSourceIndex` 为原审核表行号，`final.approvalNotes` 为提交时的意见快照。Agent 创建成品前应读取 GET /api/agent/reviews 中已提交稿件的 final 并执行其中的审批意见；不使用丢弃文案。草稿的首图及审批意见仅用户可编辑；补图和补候选接口保留用户反馈。老稿件无需迁移，未重新提交前可能无上述 final 字段。
+
+### 默认采用与审批状态
+待审批稿件的 `pending` 候选在页面默认保留，不需逐条点击采用；用户保存时将保留项规范为 `adopt`，提交时只校验非空保留项，丢弃可恢复。Agent 仍只能创建 pending 候选，不能代替用户审批。稿件按 status 分为待审批（draft）与已审批（submitted）：提交即移入已审批；已审批默认只读展示 final，重新编辑并保存为待审批后需重新提交。Agent 只处理 status=submitted 的最新 final。

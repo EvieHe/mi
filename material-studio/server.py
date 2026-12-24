@@ -172,6 +172,8 @@ def save_review(c,data,agent=False):
         if status not in ('pending','adopt','discard'):raise ValueError('审核状态错误')
         # Agent may supply drafts, but may not make review decisions on behalf of owner.
         if agent and status!='pending':raise ValueError('Agent 候选必须是待审')
+        # Pending Agent candidates are retained by default; only an authenticated human save confirms adoption.
+        if not agent and status=='pending':status='adopt'
         item={'text':text,'visual':visual,'source':source,'status':status}
         image=review_image(c,row)
         if image:item['image']=image
@@ -182,7 +184,7 @@ def save_review(c,data,agent=False):
     if cover is not None and (type(cover) is not int or not 0<=cover<len(clean) or clean[cover]['status']=='discard'):raise ValueError('首图必须是未丢弃的候选')
     if not isinstance(notes,str) or len(notes)>10000:raise ValueError('审批意见格式错误或过长')
     if agent and (cover is not None or notes or old.get('coverIndex') is not None or old.get('approvalNotes')):raise ReviewConflict('首图和审批意见仅由用户设置；Agent 请使用补图或补候选接口')
-    if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
+    if submit and (not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请至少保留一条非空文案，并补全所有保留文案')
     item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
     item.update(review_option_fields(data,old))
     item.update(coverIndex=cover,approvalNotes=notes)

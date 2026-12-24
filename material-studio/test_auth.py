@@ -99,7 +99,9 @@ with tempfile.TemporaryDirectory() as t:
         r=req('/api/reviews',draft,c3);assert r[0]==200
         saved=json.loads(r[1])['item'];assert saved['revision']==1 and saved['status']=='draft'
         assert req('/api/reviews',draft,c3)[0]==409
-        saved['submit']=True;assert req('/api/reviews',saved,c3)[0]==400
+        assert saved['rows'][0]['status']=='adopt' and saved['rows'][1]['status']=='discard'
+        saved['submit']=True;assert req('/api/reviews',dict(saved,rows=[{'text':'','status':'pending'}]),c3)[0]==400
+        assert req('/api/reviews',dict(saved,rows=[{'text':'不留','status':'discard'}]),c3)[0]==400
         saved['rows'][0]['status']='adopt';saved['rows'][0]['text']='修改后保留';saved['titleOptions']=['原题','候选标题'];saved['bodyOptions']=['正文候选'];saved['title']='用户自定义标题'
         r=req('/api/reviews',saved,c3);assert r[0]==200
         final=json.loads(r[1])['item'];assert final['status']=='submitted' and final['revision']==2 and len(final['final']['rows'])==1 and final['final']['rows'][0]['text']=='修改后保留'
@@ -108,10 +110,11 @@ with tempfile.TemporaryDirectory() as t:
         assert final['titleOptions']==['原题','候选标题'] and final['bodyOptions']==['正文候选']
         assert final['final']['title']=='用户自定义标题' and 'titleOptions' not in final['final'] and 'bodyOptions' not in final['final']
         assert final['final']['coverIndex']==0 and final['final']['coverSourceIndex']==0
-        cov={'id':str(uuid.uuid4()),'title':'首图测试','rows':[{'text':'第一条','status':'adopt'},{'text':'弃用','status':'discard'},{'text':'指定首图','status':'adopt'}],'coverIndex':2,'approvalNotes':'首图表情夸张，正文不要说教'}
+        cov={'id':str(uuid.uuid4()),'title':'首图测试','rows':[{'text':'第一条','status':'pending'},{'text':'弃用','status':'discard'},{'text':'指定首图','status':'pending'}],'coverIndex':2,'approvalNotes':'首图表情夸张，正文不要说教'}
         assert req('/api/reviews',dict(cov,coverIndex=1),c3)[0]==400
         cv=json.loads(req('/api/reviews',cov,c3)[1])['item']
         assert cv['coverIndex']==2 and cv['approvalNotes']==cov['approvalNotes']
+        cv['rows'][0]['status']='pending';cv['rows'][2]['status']='pending'
         cv=json.loads(req('/api/reviews',dict(cv,submit=True),c3)[1])['item']
         assert [r['text'] for r in cv['final']['rows']]==['指定首图','第一条']
         assert cv['final']['coverSourceIndex']==2 and cv['final']['approvalNotes']==cov['approvalNotes']
@@ -144,7 +147,7 @@ with tempfile.TemporaryDirectory() as t:
         assert cnew['id'] not in [x['id'] for x in json.loads(ar('/api/agent/reviews',token=token)[1])['items']]
         aa['coverIndex']=0;aa['approvalNotes']='保留炸毛感'
         aa=json.loads(req('/api/reviews',aa,c3)[1])['item']
-        assert ar('/api/agent/reviews',{'items':[dict(aa,coverIndex=None,approvalNotes='')]},token)[0]==409
+        assert ar('/api/agent/reviews',{'items':[dict(aa,coverIndex=None,approvalNotes='',rows=[dict(aa['rows'][0],status='pending')])]},token)[0]==409
         aa['rows'][0]['status']='adopt'
         aa=json.loads(req('/api/reviews',aa,c3)[1])['item']
         assert ar('/api/agent/reviews',{'items':[aa]},token)[0]==400
