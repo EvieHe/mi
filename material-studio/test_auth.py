@@ -107,6 +107,14 @@ with tempfile.TemporaryDirectory() as t:
         assert json.loads(req('/api/reviews',cookie=c3)[1])['items'][0]==final
         assert final['titleOptions']==['原题','候选标题'] and final['bodyOptions']==['正文候选']
         assert final['final']['title']=='用户自定义标题' and 'titleOptions' not in final['final'] and 'bodyOptions' not in final['final']
+        assert final['final']['coverIndex']==0 and final['final']['coverSourceIndex']==0
+        cov={'id':str(uuid.uuid4()),'title':'首图测试','rows':[{'text':'第一条','status':'adopt'},{'text':'弃用','status':'discard'},{'text':'指定首图','status':'adopt'}],'coverIndex':2,'approvalNotes':'首图表情夸张，正文不要说教'}
+        assert req('/api/reviews',dict(cov,coverIndex=1),c3)[0]==400
+        cv=json.loads(req('/api/reviews',cov,c3)[1])['item']
+        assert cv['coverIndex']==2 and cv['approvalNotes']==cov['approvalNotes']
+        cv=json.loads(req('/api/reviews',dict(cv,submit=True),c3)[1])['item']
+        assert [r['text'] for r in cv['final']['rows']]==['指定首图','第一条']
+        assert cv['final']['coverSourceIndex']==2 and cv['final']['approvalNotes']==cov['approvalNotes']
         # Scoped direct agent API: batch creation, all-or-nothing conflict, image linkage and review preservation.
         def ar(path,data=None,token=None):
             headers={'Authorization':'Bearer '+(token or 'x'*43)}
@@ -117,6 +125,9 @@ with tempfile.TemporaryDirectory() as t:
         assert ar('/api/agent/reviews')[0]==401
         assert req('/api/review-token',{},c3,origin='https://evil.example')[0]==403
         token=json.loads(req('/api/review-token',{},c3)[1])['token']
+        readback=next(x for x in json.loads(ar('/api/agent/reviews',token=token)[1])['items'] if x['id']==cv['id'])
+        assert readback['final']==cv['final']
+        assert ar('/api/agent/reviews',{'items':[{'id':str(uuid.uuid4()),'title':'不可代理审批','rows':[{'text':'候选'}],'approvalNotes':'冒充用户'}]},token)[0]==409
         assert ar('/api/agent/catalog',token=token)[0]==200
         cat=json.loads(ar('/api/agent/catalog',token=token)[1])['items']; ref=next(x for x in cat if x['hasImage'])
         assert ar(ref['imageRef'],token=token)[0]==200
@@ -131,6 +142,9 @@ with tempfile.TemporaryDirectory() as t:
         cnew={'id':str(uuid.uuid4()),'title':'rollback','rows':[{'text':'x'}]}
         assert ar('/api/agent/reviews',{'items':[cnew,a]},token)[0]==409
         assert cnew['id'] not in [x['id'] for x in json.loads(ar('/api/agent/reviews',token=token)[1])['items']]
+        aa['coverIndex']=0;aa['approvalNotes']='保留炸毛感'
+        aa=json.loads(req('/api/reviews',aa,c3)[1])['item']
+        assert ar('/api/agent/reviews',{'items':[dict(aa,coverIndex=None,approvalNotes='')]},token)[0]==409
         aa['rows'][0]['status']='adopt'
         aa=json.loads(req('/api/reviews',aa,c3)[1])['item']
         assert ar('/api/agent/reviews',{'items':[aa]},token)[0]==400
@@ -144,6 +158,7 @@ with tempfile.TemporaryDirectory() as t:
         status,raw=ar('/api/agent/reviews/options',{'items':[options]},token);assert status==200,(status,raw)
         newer=json.loads(raw)['items'][0]
         assert newer['titleOptions']==['备选A','备选B'] and newer['bodyOptions']==['正文候选1']
+        assert newer['coverIndex']==0 and newer['approvalNotes']=='保留炸毛感'
         assert newer['title']==updated['title'] and newer['body']==updated['body'] and newer['rows']==updated['rows']
         assert ar('/api/agent/reviews/options',{'items':[options]},token)[0]==409
         invalid=dict(options,revision=newer['revision'],title='覆盖标题')

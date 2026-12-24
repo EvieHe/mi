@@ -55,3 +55,6 @@ Agent 专用令牌不允许改人工审核决定、提交最终稿、删除素�
 {"items":[{"id":"12345678-1234-4321-9876-123456789abc","revision":1,"titleOptions":["推荐标题","备选标题"],"bodyOptions":["推荐正文","备选正文"]}]}
 ```
 旧稿件无候选字段时仍可正常查看与编辑；原稿的 title 和 body 不受影响。
+
+### 首图与审批意见
+用户可选择未丢弃的候选为首图，允许取消选择。草稿 `coverIndex` 为原审核表中从 0 开始的行号或 null，`approvalNotes` 是整篇稿件的人工审批意见（最多 10000 字符）。提交时，首图必须采用；未指定时默认第一条采用文案。最终稿 `final.rows` 将首图排到第一条，其余采用文案维持原顺序，`final.coverIndex` 为 0，`final.coverSourceIndex` 为原审核表行号，`final.approvalNotes` 为提交时的意见快照。Agent 创建成品前应读取 GET /api/agent/reviews 中已提交稿件的 final 并执行其中的审批意见；不使用丢弃文案。草稿的首图及审批意见仅用户可编辑；补图和补候选接口保留用户反馈。老稿件无需迁移，未重新提交前可能无上述 final 字段。

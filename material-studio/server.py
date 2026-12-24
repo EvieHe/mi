@@ -177,10 +177,20 @@ def save_review(c,data,agent=False):
         if image:item['image']=image
         clean.append(item)
     if agent and any(r['status']!='pending' for r in old.get('rows',[])):raise ReviewConflict('已有人工审核，不允许 Agent 整稿覆盖；请使用补图接口')
+    cover=data.get('coverIndex',old.get('coverIndex'))
+    notes=data.get('approvalNotes',old.get('approvalNotes',''))
+    if cover is not None and (type(cover) is not int or not 0<=cover<len(clean) or clean[cover]['status']=='discard'):raise ValueError('首图必须是未丢弃的候选')
+    if not isinstance(notes,str) or len(notes)>10000:raise ValueError('审批意见格式错误或过长')
+    if agent and (cover is not None or notes or old.get('coverIndex') is not None or old.get('approvalNotes')):raise ReviewConflict('首图和审批意见仅由用户设置；Agent 请使用补图或补候选接口')
     if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
     item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
     item.update(review_option_fields(data,old))
-    if submit:item['final']={'title':title,'body':body,'tags':tags,'rows':[r for r in clean if r['status']=='adopt']}
+    item.update(coverIndex=cover,approvalNotes=notes)
+    if submit:
+        if cover is None:cover=next(i for i,r in enumerate(clean) if r['status']=='adopt')
+        if clean[cover]['status']!='adopt':raise ValueError('提交的首图必须已采用')
+        ordered=[clean[cover]]+[r for i,r in enumerate(clean) if i!=cover and r['status']=='adopt']
+        item['final']={'title':title,'body':body,'tags':tags,'rows':ordered,'coverIndex':0,'coverSourceIndex':cover,'approvalNotes':notes}
     elif old.get('final'):item['final']=old['final']
     c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
     return item
