@@ -106,12 +106,18 @@ with tempfile.TemporaryDirectory() as d:
    for width in (320,390):
     page.set_viewport_size({'width':width,'height':844})
     assert page.locator('#draftEditor').evaluate('e=>e.scrollWidth<=e.clientWidth+1')
+   rows.first.locator('.review-original input[type=file]').set_input_files({'name':'review.png','mimeType':'image/png','buffer':png})
+   expect(rows.first.locator('.review-original img')).to_be_visible()
+   rows.first.locator('.reference-preview').click()
+   expect(page.locator('dialog .review-zoom')).to_be_visible()
+   page.locator('dialog').get_by_role('button',name='关闭').click()
    rows.first.get_by_label('候选文案').fill('修改后第一条')
    rows.first.get_by_role('button',name='采用',exact=True).click()
    rows.nth(1).get_by_role('button',name='丢弃',exact=True).click()
    page.get_by_role('button',name='保存草稿').click();expect(page.locator('#toast')).to_contain_text('草稿已保存')
    page.reload();expect(page.locator('#draftTitle')).to_have_value('一些得意的小猫')
    expect(rows.first.get_by_label('候选文案')).to_have_value('修改后第一条')
+   expect(rows.first.locator('.review-original img')).to_be_visible()
    page.get_by_role('button',name='提交最终稿').click();expect(page.locator('#draftState')).to_contain_text('最终稿已提交')
    page.reload();expect(page.locator('#draftState')).to_contain_text('最终稿已提交')
    page.locator('#materialsTab').click();expect(page.locator('#uploadBatch')).to_be_visible()
@@ -150,3 +156,4 @@ with tempfile.TemporaryDirectory() as d:
    print('PERFORMANCE UI PASS: no catalog requests on drafts, compact catalog, 24-card pages and full-filter select')
    browser.close()
  finally:p.terminate();p.wait()
+

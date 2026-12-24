@@ -23,3 +23,26 @@ Agent 从平台合法可见内容中筛选，逐图核验准确文案及画面�
 
 ## 独立 mi 仓库部署
 工作流在 EvieHe/mi 的 main 分支，仅响应 material-studio/** 和专用 workflow 修改。使用 mi-material-studio 环境：变量 TENCENT_SSH_HOST、TENCENT_SSH_USER，Secrets TENCENT_SSH_PRIVATE_KEY、TENCENT_SSH_KNOWN_HOSTS。已有仓库的环境凭据不会自动跨仓库继承。禁止将凭据写入代码或打印到日志。
+
+
+
+## Agent 审核接口（独立权限）
+在「稿件审核 → Agent 接口授权」生成令牌，有效期 30 天；仅显示一次。
+将令牌安全注入 Agent 的环境变量 MI_REVIEW_TOKEN，不在聊天、浏览器 URL、Git 仓库或 CI 日志中公开。生成新令牌 / 修改账户密码会撤销旧令牌。
+- GET /api/agent/catalog?category=圣诞·平安夜&limit=100：小型素材目录，含 id、原梗、原帖链接、图像引用。只在选中图片时 GET 返回的 imageRef。
+- GET /api/agent/reviews：读取所有审核草稿及最终稿、状态、revision，图片仅为引用。
+- POST /api/agent/reviews：批量创建或修改未审核稿件，一次 1—20 份，最多 60 行/稿。原子事务；同一 id+revision 防重复及误覆盖。
+- POST /api/agent/reviews/images：批量补充原图，不改变文字或采用/丢弃决定；index 从 0 开始，必须携带最新 revision；已提交稿件禁止 Agent 更新。
+- GET /api/agent/reviews/image/<哈希>：读取已关联的原图。
+示例（所有 Agent 请求使用 Authorization: Bearer $MI_REVIEW_TOKEN）：
+
+```json
+{"items":[{"id":"12345678-1234-4321-9876-123456789abc","revision":0,"title":"稿件标题","body":"正文","tags":"#标签","rows":[{"text":"原梗","visual":"画面要求","source":"原帖链接","materialId":"素材目录ID","status":"pending"}]}]}
+```
+
+补图示例（如来自素材库，优先使用 materialId，无需重新传图）：
+```json
+{"items":[{"id":"12345678-1234-4321-9876-123456789abc","revision":1,"rows":[{"index":0,"materialId":"素材目录ID"}]}]}
+```
+新增参考图可用 `"imageUpload":{"mime":"image/jpeg","base64":"..."}` 替代 materialId，单张压缩至不超过 512KB（建议最长边 1200px、240KB 左右），也可复用返回的 image 引用。不支持从外部 URL 自动下载，避免失效与越权。
+Agent 专用令牌不允许改人工审核决定、提交最终稿、删除素材、修改账号或访问帖子成品数据。HTTP 409 先读取最新版本，不要盲目重试。列表返回元数据；小图按需读取。老稿件保持兼容。

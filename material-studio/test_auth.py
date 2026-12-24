@@ -105,6 +105,42 @@ with tempfile.TemporaryDirectory() as t:
         final=json.loads(r[1])['item'];assert final['status']=='submitted' and final['revision']==2 and len(final['final']['rows'])==1 and final['final']['rows'][0]['text']=='修改后保留'
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert json.loads(req('/api/reviews',cookie=c3)[1])['items'][0]==final
+        # Scoped direct agent API: batch creation, all-or-nothing conflict, image linkage and review preservation.
+        def ar(path,data=None,token=None):
+            headers={'Authorization':'Bearer '+(token or 'x'*43)}
+            if data is not None:headers['Content-Type']='application/json'
+            try:r=urllib.request.urlopen(urllib.request.Request(base+path,headers=headers,data=json.dumps(data).encode() if data is not None else None),timeout=6)
+            except urllib.error.HTTPError as e:r=e
+            return r.code,r.read()
+        assert ar('/api/agent/reviews')[0]==401
+        assert req('/api/review-token',{},c3,origin='https://evil.example')[0]==403
+        token=json.loads(req('/api/review-token',{},c3)[1])['token']
+        assert ar('/api/agent/catalog',token=token)[0]==200
+        cat=json.loads(ar('/api/agent/catalog',token=token)[1])['items']; ref=next(x for x in cat if x['hasImage'])
+        assert ar(ref['imageRef'],token=token)[0]==200
+        assert ar('/api/items',token=token)[0]==401
+        a={'id':str(uuid.uuid4()),'title':'agent 1','rows':[{'text':'reference','materialId':ref['id']}]}
+        b={'id':str(uuid.uuid4()),'title':'agent 2','rows':[{'text':'upload','imageUpload':{'mime':'image/png','base64':base64.b64encode(png).decode()}}]}
+        result=ar('/api/agent/reviews',{'items':[a,b]},token);assert result[0]==200,result
+        aa,bb=json.loads(result[1])['items']
+        assert aa['rows'][0]['image'].startswith('/api/images/')
+        assert ar('/api/agent/reviews/image/'+bb['rows'][0]['image'].rsplit('/',1)[1],token=token)[1]==png
+        assert req(aa['rows'][0]['image'],cookie=c3)[0]==200
+        cnew={'id':str(uuid.uuid4()),'title':'rollback','rows':[{'text':'x'}]}
+        assert ar('/api/agent/reviews',{'items':[cnew,a]},token)[0]==409
+        assert cnew['id'] not in [x['id'] for x in json.loads(ar('/api/agent/reviews',token=token)[1])['items']]
+        aa['rows'][0]['status']='adopt'
+        aa=json.loads(req('/api/reviews',aa,c3)[1])['item']
+        assert ar('/api/agent/reviews',{'items':[aa]},token)[0]==400
+        patch={'id':aa['id'],'revision':aa['revision'],'rows':[{'index':0,'image':bb['rows'][0]['image']}]}
+        updated=json.loads(ar('/api/agent/reviews/images',{'items':[patch]},token)[1])['items'][0]
+        assert updated['rows'][0]['status']=='adopt' and updated['rows'][0]['image']==bb['rows'][0]['image']
+        assert ar('/api/agent/reviews/images',{'items':[patch]},token)[0]==409
+        updated['submit']=True
+        assert ar('/api/agent/reviews',{'items':[updated]},token)[0]==409
+        assert req('/api/review-token',{'revoke':True},c3)[0]==200
+        assert ar('/api/agent/reviews',token=token)[0]==401
+        print('PASS: scoped agent batch reads/writes, library original, inline thumbnail, atomic rollback, image patch, decision protection, token revocation')
         # Legacy inline images must be read on demand, without changing stored bytes.
         original=json.loads(req('/api/items',cookie=c3)[1])
         legacy={'id':'legacy-inline','text':'legacy screenshot','image':'data:image/png;base64,'+base64.b64encode(png).decode()}
@@ -132,3 +168,4 @@ with tempfile.TemporaryDirectory() as t:
         print('PASS: migration, password change, cookie attributes, session revocation, persistent login and data save, origin rejection and logout')
     finally:
         if p and p.poll() is None:p.terminate();p.wait()
+

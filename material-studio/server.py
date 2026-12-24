@@ -36,6 +36,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_review_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_ingest_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, remembered INTEGER NOT NULL)')
         if not c.execute('SELECT 1 FROM mi_auth WHERE id=1').fetchone():
@@ -71,6 +72,10 @@ def used_images(c,items=None):
         if isinstance(image,str):used.add(image)
     for (payload,) in c.execute('SELECT payload FROM mi_posts'):
         used.update(json.loads(payload).get('images',[]))
+    for (payload,) in c.execute('SELECT payload FROM mi_reviews'):
+        draft=json.loads(payload)
+        used.update(r.get('image') for r in draft.get('rows',[]) if r.get('image'))
+        used.update(r.get('image') for r in draft.get('final',{}).get('rows',[]) if r.get('image'))
     return used
 def gc_images(c,images,items=None):
     used=used_images(c,items)
@@ -85,6 +90,77 @@ def save_post(c,fields,images,post_id=None):
     if any(not c.execute('SELECT 1 FROM mi_images WHERE id=?',(x.rsplit('/',1)[-1],)).fetchone() for x in images):raise ValueError('图片不存在，请重新上传')
     created=int(time.time());item=dict(fields,id=post_id or str(uuid.uuid4()),images=images,created=created)
     c.execute('INSERT INTO mi_posts VALUES (?,?,?)',(item['id'],json.dumps(item,ensure_ascii=False),created))
+    return item
+
+class ReviewConflict(ValueError): pass
+
+def review_image(c,row):
+    # Only local images or explicitly selected library material; no remote URL fetch.
+    value=row.get('image','')
+    material=row.get('materialId','')
+    upload=row.get('imageUpload')
+    if not isinstance(value,str) or not isinstance(material,str) or len(material)>128:
+        raise ValueError('参考图格式错误')
+    if upload is not None:
+        if not isinstance(upload,dict):raise ValueError('图片上传格式错误')
+        mime=upload.get('mime'); raw=upload.get('base64')
+        if not isinstance(raw,str) or len(raw)>700000:raise ValueError('审核小图限制512KB')
+        try: data=base64.b64decode(raw,validate=True)
+        except (ValueError,TypeError):raise ValueError('图片编码错误')
+        if len(data)>512*1024:raise ValueError('审核小图限制512KB')
+        return write_image(c,mime,data)
+    if material:
+        items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+        item=next((i for i in items if i['id']==material),None)
+        if not item:raise ValueError('原图素材不存在')
+        image=item.get('image','')
+        if not isinstance(image,str) or not image:raise ValueError('此素材没有原图')
+        if image.startswith('/api/images/'):value=image
+        elif image.startswith('data:image/'):
+            head,raw=image.split(',',1);return write_image(c,head[5:].split(';',1)[0],base64.b64decode(raw,validate=True))
+        elif image.startswith('ref/'):
+            file=(STATIC/image).resolve()
+            if STATIC not in file.parents or not file.is_file():raise ValueError('原图文件不存在')
+            return write_image(c,mimetypes.guess_type(file.name)[0],file.read_bytes())
+        else:raise ValueError('原图未保存在素材库，请先上传小图')
+    if not value:return ''
+    if not re.fullmatch(r'/api/images/[a-f0-9]{64}',value) or not c.execute('SELECT 1 FROM mi_images WHERE id=?',(value.rsplit('/',1)[-1],)).fetchone():
+        raise ValueError('审核原图不存在')
+    return value
+
+def save_review(c,data,agent=False):
+    key=data.get('id')
+    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9-]{36}',key):raise ValueError('稿件编号无效')
+    revision=data.get('revision',0)
+    if type(revision) is not int or revision<0:raise ValueError('版本无效')
+    submit=data.get('submit') is True
+    title=data.get('title',''); body=data.get('body',''); tags=data.get('tags',''); rows=data.get('rows')
+    if any(not isinstance(v,str) or len(v)>limit for v,limit in [(title,300),(body,10000),(tags,2000)]):raise ValueError('稿件文字过长或格式错误')
+    if not title.strip():raise ValueError('请填写标题')
+    if not isinstance(rows,list) or not 1<=len(rows)<=60:raise ValueError('请保留1—60条候选文案')
+    current=c.execute('SELECT payload FROM mi_reviews WHERE id=?',(key,)).fetchone()
+    old=json.loads(current[0]) if current else {}
+    if old.get('revision',0)!=revision:raise ReviewConflict('稿件已在其他设备修改，请刷新后再编辑')
+    if agent and (submit or (old and old.get('status')=='submitted')):raise ReviewConflict('Agent 不能提交或覆盖最终稿')
+    if not current and c.execute('SELECT count(*) FROM mi_reviews').fetchone()[0]>=500:raise ValueError('稿件数量已达上限')
+    clean=[]
+    for row in rows:
+        if not isinstance(row,dict):raise ValueError('文案格式错误')
+        text=row.get('text',''); visual=row.get('visual',''); source=row.get('source',''); status=row.get('status','pending')
+        if any(not isinstance(v,str) or len(v)>limit for v,limit in [(text,2000),(visual,2000),(source,2000)]):raise ValueError('单条文字过长或格式错误')
+        if status not in ('pending','adopt','discard'):raise ValueError('审核状态错误')
+        # Agent may supply drafts, but may not make review decisions on behalf of owner.
+        if agent and status!='pending':raise ValueError('Agent 候选必须是待审')
+        item={'text':text,'visual':visual,'source':source,'status':status}
+        image=review_image(c,row)
+        if image:item['image']=image
+        clean.append(item)
+    if agent and any(r['status']!='pending' for r in old.get('rows',[])):raise ReviewConflict('已有人工审核，不允许 Agent 整稿覆盖；请使用补图接口')
+    if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
+    item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
+    if submit:item['final']={'title':title,'body':body,'tags':tags,'rows':[r for r in clean if r['status']=='adopt']}
+    elif old.get('final'):item['final']=old['final']
+    c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
     return item
 
 class Handler(BaseHTTPRequestHandler):
@@ -149,6 +225,48 @@ class Handler(BaseHTTPRequestHandler):
         q=ATTEMPTS[key]
         if len(q)>=10 or len(GLOBAL)>=40:return False
         q.append(now);GLOBAL.append(now);return True
+    def review_token(self,c):
+        match=re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})',self.headers.get('Authorization',''))
+        return bool(match and c.execute('SELECT 1 FROM mi_review_tokens WHERE token_hash=? AND expires>?',(digest(match.group(1)),int(time.time()))).fetchone())
+    def agent_review(self,path):
+        # Scoped credentials; no normal account privileges and no final submission.
+        with AUTH_LOCK, db() as c:
+            if not self.review_token(c):return self.error(401,'审核授权无效或过期')
+            try:
+                payload=self.payload(12*1024*1024)
+                if not isinstance(payload,dict):raise ValueError('请求格式错误')
+                c.execute('BEGIN IMMEDIATE')
+                if path=='/api/agent/reviews':
+                    rows=payload.get('items')
+                    if not isinstance(rows,list) or not 1<=len(rows)<=20 or any(not isinstance(x,dict) for x in rows):raise ValueError('每批1—20份稿件')
+                    items=[save_review(c,x,agent=True) for x in rows]
+                else:
+                    edits=payload.get('items')
+                    if not isinstance(edits,list) or not 1<=len(edits)<=20:raise ValueError('每批1—20份稿件')
+                    items=[]
+                    for entry in edits:
+                        if not isinstance(entry,dict):raise ValueError('请求格式错误')
+                        row=c.execute('SELECT payload FROM mi_reviews WHERE id=?',(entry.get('id'),)).fetchone()
+                        if not row:raise ValueError('稿件不存在')
+                        item=json.loads(row[0])
+                        if item['revision']!=entry.get('revision') or item['status']=='submitted':raise ReviewConflict('稿件已修改或已提交')
+                        patches=entry.get('rows')
+                        if not isinstance(patches,list) or not 1<=len(patches)<=60:raise ValueError('补图列表格式错误')
+                        for patch in patches:
+                            if not isinstance(patch,dict):raise ValueError('补图格式错误')
+                            idx=patch.get('index')
+                            if type(idx) is not int or not 0<=idx<len(item['rows']):raise ValueError('行号无效')
+                            image=review_image(c,patch)
+                            if not image:raise ValueError('请选择原图')
+                            item['rows'][idx]['image']=image
+                        item['revision']+=1;item['updated']=int(time.time())
+                        c.execute('UPDATE mi_reviews SET payload=?,updated=? WHERE id=?',(json.dumps(item,ensure_ascii=False),item['updated'],item['id']))
+                        items.append(item)
+                c.commit()
+                return self.reply(200,{'items':items})
+            except ReviewConflict as e:c.rollback();return self.error(409,str(e))
+            except (ValueError,TypeError,KeyError,AttributeError) as e:c.rollback();return self.error(400,str(e))
+            except OSError as e:c.rollback();return self.error(507,str(e))
     def do_GET(self):
         path=unquote(urlsplit(self.path).path)
         if path=='/healthz':return self.reply(200,{'ok':True})
@@ -157,7 +275,21 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html','/login','/account'):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
-        if not self.require():return
+        if path.startswith('/api/agent/'):
+            with db() as c:
+                if not self.review_token(c):return self.error(401,'审核授权无效或过期')
+            if path=='/api/agent/reviews':path='/api/reviews'
+            elif path=='/api/agent/catalog':path='/api/catalog'
+            elif path.startswith('/api/agent/reviews/image/'):
+                key=path.rsplit('/',1)[-1]
+                ref='/api/images/'+key
+                with db() as c:
+                    found=any(ref==r.get('image') for (raw,) in c.execute('SELECT payload FROM mi_reviews') for r in json.loads(raw).get('rows',[]))
+                    if not found:return self.error(404,'not found')
+                path=ref
+            elif path.startswith('/api/agent/catalog/image/'):path=path.replace('/api/agent/catalog/','/api/catalog/',1)
+            else:return self.error(404,'not found')
+        elif not self.require():return
         if path=='/api/reviews':
             with db() as c: rows=[json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_reviews ORDER BY updated DESC,rowid DESC LIMIT 500')]
             return self.reply(200,{'items':rows})
@@ -199,11 +331,11 @@ class Handler(BaseHTTPRequestHandler):
             category=params.get('category',[''])[0];status=params.get('status',[''])[0];cover=params.get('cover',[''])[0]
             items=[i for i in items if (not category or i.get('category')==category) and (not status or i.get('status')==status) and (cover!='1' or i.get('cover') is True)]
             total=len(items)
-            fields=('id','text','category','status','cover','tags','notes','title','author','likes','saves','followers','created','source')
+            fields=('id','text','category','status','cover','tags','notes','title','author','likes','saves','followers','created','source','url','page','visual')
             rows=[]
             for i in items[offset:offset+limit]:
                 row={k:i[k] for k in fields if k in i and i[k] not in (None,'',[])}
-                row['hasImage']=bool(i.get('image'));row['imageRef']='/api/catalog/image/'+quote(i['id'],safe='') if i.get('image') else None;rows.append(row)
+                row['hasImage']=bool(i.get('image'));row['imageRef']=('/api/agent/catalog/image/' if urlsplit(self.path).path.startswith('/api/agent/') else '/api/catalog/image/')+quote(i['id'],safe='') if i.get('image') else None;rows.append(row)
             return self.reply(200,{'version':1,'count':total,'offset':offset,'nextOffset':offset+len(rows) if offset+len(rows)<total else None,'items':rows})
         if path.startswith('/api/catalog/image/'):
             item_id=path[len('/api/catalog/image/'):]
@@ -288,6 +420,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path=urlsplit(self.path).path
         if path=='/api/agent/posts':return self.agent_post()
+        if path in ('/api/agent/reviews','/api/agent/reviews/images'):return self.agent_review(path)
         if not self.same_origin():return self.error(403,'请求来源不正确')
         if path=='/api/images':
             if not self.require():return
@@ -309,38 +442,25 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
+            if path=='/api/review-token':
+                if not self.require():return
+                with db() as c:
+                    c.execute('DELETE FROM mi_review_tokens')
+                    if data.get('revoke') is True:return self.reply(200,{'ok':True})
+                    token=secrets.token_urlsafe(32)
+                    expires=int(time.time())+30*86400
+                    c.execute('INSERT INTO mi_review_tokens VALUES (?,?)',(digest(token),expires))
+                return self.reply(200,{'token':token,'expires':expires})
             if path=='/api/reviews':
                 if not self.require():return
                 try:
-                    key=data.get('id')
-                    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9-]{36}',key):raise ValueError('稿件编号无效')
-                    revision=data.get('revision',0)
-                    if type(revision) is not int or revision<0:raise ValueError('版本无效')
-                    submit=data.get('submit') is True
-                    title=data.get('title',''); body=data.get('body',''); tags=data.get('tags',''); rows=data.get('rows')
-                    if any(not isinstance(v,str) or len(v)>limit for v,limit in [(title,300),(body,10000),(tags,2000)]):raise ValueError('稿件文字过长或格式错误')
-                    if not title.strip():raise ValueError('请填写标题')
-                    if not isinstance(rows,list) or not 1<=len(rows)<=60:raise ValueError('请保留1—60条候选文案')
-                    clean=[]
-                    for row in rows:
-                        if not isinstance(row,dict):raise ValueError('文案格式错误')
-                        text=row.get('text',''); visual=row.get('visual',''); source=row.get('source',''); status=row.get('status','pending')
-                        if any(not isinstance(v,str) or len(v)>limit for v,limit in [(text,2000),(visual,2000),(source,2000)]):raise ValueError('单条文字过长或格式错误')
-                        if status not in ('pending','adopt','discard'):raise ValueError('审核状态错误')
-                        clean.append({'text':text,'visual':visual,'source':source,'status':status})
-                    if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
                     with db() as c:
                         c.execute('BEGIN IMMEDIATE')
-                        current=c.execute('SELECT payload FROM mi_reviews WHERE id=?',(key,)).fetchone()
-                        old=json.loads(current[0]) if current else {}
-                        if old.get('revision',0)!=revision:return self.error(409,'稿件已在其他设备修改，请刷新后再编辑')
-                        if not current and c.execute('SELECT count(*) FROM mi_reviews').fetchone()[0]>=500:raise ValueError('稿件数量已达上限')
-                        item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
-                        if submit:item['final']={'title':title,'body':body,'tags':tags,'rows':[r for r in clean if r['status']=='adopt']}
-                        elif old.get('final'):item['final']=old['final']
-                        c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
+                        item=save_review(c,data)
                     return self.reply(200,{'item':item})
+                except ReviewConflict as e:return self.error(409,str(e))
                 except (ValueError,TypeError) as e:return self.error(400,str(e))
+                except OSError as e:return self.error(507,str(e))
             if path=='/api/posts':
                 if not self.require():return
                 try:
@@ -426,7 +546,7 @@ class Handler(BaseHTTPRequestHandler):
                     salt,verifier,_=c.execute('SELECT salt,verifier,must_change FROM mi_auth WHERE id=1').fetchone()
                     if not hmac.compare_digest(derive(old,salt),verifier):return self.error(401,'旧密码不正确')
                     s=secrets.token_bytes(24);c.execute('UPDATE mi_auth SET salt=?,verifier=?,must_change=0 WHERE id=1',(s,derive(new,s)))
-                    c.execute('DELETE FROM mi_sessions');ck=self.issue(c,bool(identity[0]))
+                    c.execute('DELETE FROM mi_sessions');c.execute('DELETE FROM mi_review_tokens');ck=self.issue(c,bool(identity[0]))
                 return self.reply(200,{'ok':True},ck)
         return self.error(404,'not found')
     def do_PUT(self):
@@ -457,3 +577,4 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     init()
     ThreadingHTTPServer((os.getenv('BIND','127.0.0.1'),PORT),Handler).serve_forever()
+

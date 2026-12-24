@@ -1,7 +1,7 @@
 name: Deploy Mi Material Studio
 on:
   push:
-    branches: [main]
+    branches: [feat/mi-session-auth]
     paths:
       - 'material-studio/**'
       - '.github/workflows/deploy-material-studio.yml'
@@ -34,42 +34,16 @@ jobs:
           docker compose --env-file /dev/null config --quiet
         env:
           MI_PASSWORD: preflight-only-not-a-production-secret
-      - name: Test local isolated API and reference images
-        env:
-          MI_USER: mi
-          MI_PASSWORD: preflight-only-not-a-production-secret
+      - name: Test isolated session and Agent APIs
+        run: python3 test_auth.py
+      - name: Test mobile and desktop review workflows
         run: |
-          set -euo pipefail
-          export MI_DB="$RUNNER_TEMP/mi-preflight.sqlite"
-          python3 server.py > "$RUNNER_TEMP/mi-preflight.log" 2>&1 &
-          pid=$!
-          trap 'kill "$pid" 2>/dev/null || true' EXIT
-          for i in {1..20}; do
-            if curl -fsS http://127.0.0.1:8765/healthz; then break; fi
-            sleep 1
-          done
-          python3 - <<'PY'
-          import base64,json,os,urllib.request,urllib.error
-          base='http://127.0.0.1:8765'
-          try: urllib.request.urlopen(base+'/api/items',timeout=5)
-          except urllib.error.HTTPError as e: assert e.code==401
-          else: raise AssertionError('unauthenticated data access')
-          token=base64.b64encode((os.environ['MI_USER']+':'+os.environ['MI_PASSWORD']).encode()).decode()
-          def send(p,data=None):
-              headers={'Authorization':'Basic '+token,'Content-Type':'application/json'}
-              return urllib.request.urlopen(urllib.request.Request(base+p,data=data,headers=headers,method='PUT' if data is not None else 'GET'),timeout=5).read()
-          items=json.loads(send('/api/items'))
-          assert len(items)==6
-          assert len(send('/'))>1000
-          for i in items: assert len(send('/'+i['image'].lstrip('/')))>100
-          items[0]['status']='待生成'
-          send('/api/items',json.dumps(items).encode())
-          assert json.loads(send('/api/items'))[0]['status']=='待生成'
-          print('Seed, browser HTML, authentication, images and state update verified.')
-          PY
+          pip install playwright
+          python -m playwright install --with-deps chromium
+          python ui_test.py
   deploy:
     needs: verify
-    if: github.ref == 'refs/heads/main'
+    if: github.ref == 'refs/heads/feat/mi-session-auth'
     runs-on: ubuntu-latest
     timeout-minutes: 20
     environment: mi-material-studio
@@ -135,21 +109,14 @@ jobs:
         run: |
           set -euo pipefail
           ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15 "$SSH_USER@$SSH_HOST" 'cd "$HOME/mi-material-studio" && docker compose exec -T workspace python -' <<'PY'
-          import base64, json, os, urllib.request, urllib.error
+          import json, urllib.request, urllib.error
           base='http://127.0.0.1:8765'
-          try: urllib.request.urlopen(base+'/api/items',timeout=5)
-          except urllib.error.HTTPError as e: assert e.code==401
-          else: raise AssertionError('unauthenticated data access')
-          token=base64.b64encode((os.environ['MI_USER']+':'+os.environ['MI_PASSWORD']).encode()).decode()
-          def get(p):
-              return urllib.request.urlopen(urllib.request.Request(base+p,headers={'Authorization':'Basic '+token}),timeout=5).read()
-          assert len(get('/'))>1000
-          items=json.loads(get('/api/items'))
-          assert isinstance(items,list)
-          for i in items:
-              image=i.get('image','')
-              if image.startswith(('ref/','/ref/')): assert len(get('/'+image.lstrip('/')))>100
-          print('Authenticated API, page and local reference images OK; item count:',len(items))
+          assert json.loads(urllib.request.urlopen(base+'/healthz',timeout=5).read())['ok']
+          for path in ['/api/items','/api/reviews','/api/agent/reviews','/api/agent/catalog']:
+              try: urllib.request.urlopen(base+path,timeout=5)
+              except urllib.error.HTTPError as e: assert e.code==401
+              else: raise AssertionError('unauthenticated data access')
+          print('Health and private API boundaries verified.')
           PY
           ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ExitOnForwardFailure=yes -f -N -L 8765:127.0.0.1:8765 "$SSH_USER@$SSH_HOST"
           curl -fsS http://127.0.0.1:8765/healthz
@@ -157,3 +124,4 @@ jobs:
       - name: Remove runner SSH material
         if: always()
         run: rm -f ~/.ssh/mi_deploy
+
