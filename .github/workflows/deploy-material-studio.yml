@@ -39,7 +39,7 @@ jobs:
       - name: Test mobile and desktop review workflows
         run: |
           pip install playwright
-          python -m playwright install --with-deps chromium
+          if ! command -v google-chrome >/dev/null && ! command -v chromium >/dev/null; then python -m playwright install --with-deps chromium; fi
           python ui_test.py
   deploy:
     needs: verify
