@@ -127,9 +127,9 @@ with tempfile.TemporaryDirectory() as d:
    expect(fast.locator('.card')).to_have_count(6)
    assert any('/api/items?compact=1' in u for u in requests)
    # Seed a larger isolated catalog to check progressive rendering and full-filter selection.
-   original=fast.request.get('http://127.0.0.1:18766/api/items').json()
+   original=fast.evaluate("async()=>{const r=await fetch('/api/items');if(!r.ok)throw Error('catalog '+r.status);return r.json()}")
    extra=[{'id':'perf-'+str(i),'text':'performance sample '+str(i),'category':'性能验证','status':'pending','created':i} for i in range(51)]
-   assert fast.request.put('http://127.0.0.1:18766/api/items',data=original+extra,headers={'Origin':'http://127.0.0.1:18766','X-Mi-Request':'1'}).status==200
+   assert fast.evaluate("async rows=>(await fetch('/api/items',{method:'PUT',headers:{'Content-Type':'application/json','X-Mi-Request':'1'},body:JSON.stringify(rows)})).status",original+extra)==200
    fast.reload();expect(fast.locator('.card')).to_have_count(24)
    fast.locator('#loadMoreMaterials').click();expect(fast.locator('.card')).to_have_count(48)
    fast.locator('#category').select_option('性能验证');expect(fast.locator('.card')).to_have_count(24)
