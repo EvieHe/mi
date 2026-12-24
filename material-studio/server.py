@@ -91,7 +91,7 @@ class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,mime='application/json; charset=utf-8',cookie=None):
         self.send_response(code);self.send_header('Content-Type',mime);self.send_header('Content-Length',len(body));self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https: http:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
         if cookie: self.send_header('Set-Cookie',cookie)
         self.end_headers();self.wfile.write(body)
     def reply(self,code,data,cookie=None): return self.send(code,json.dumps(data,ensure_ascii=False).encode(),cookie=cookie)
