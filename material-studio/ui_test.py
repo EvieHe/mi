@@ -48,7 +48,10 @@ with tempfile.TemporaryDirectory() as d:
    expect(page.locator('#storageInfo')).to_contain_text('素材库已用',timeout=10000)
    page.locator('#postsTab').click();page.locator('#newPost').click();page.locator('dialog input.field').first.fill('测试成品帖子');page.locator('dialog textarea').fill('测试发布正文');page.locator('dialog input.field').nth(1).fill('小橘猫,封面');page.locator('dialog input[type=file]').set_input_files([{'name':'post-one.png','mimeType':'image/png','buffer':png},{'name':'post-two.png','mimeType':'image/png','buffer':png}]);page.get_by_role('button',name='保存帖子').click();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
    page.get_by_role('button',name='保存到相册',exact=True).click()
-   page.wait_for_function("window.__miShared?.length===2 || [...document.querySelectorAll('button')].some(b=>b.textContent==='图片已就绪，再点保存')")
+   for _ in range(100):
+    if page.evaluate("() => window.__miShared?.length===2 || [...document.querySelectorAll('button')].some(b=>b.textContent==='图片已就绪，再点保存')"):break
+    time.sleep(.1)
+   else:raise AssertionError('Photo share did not become ready')
    if not page.evaluate('!!window.__miShared'):page.get_by_role('button',name='图片已就绪，再点保存').click()
    shared=page.evaluate('window.__miShared')
    assert [f['name'] for f in shared]==['01.png','02.png'] and all(f['type']=='image/png' and f['size']==len(png) for f in shared)
