@@ -16,18 +16,44 @@ with tempfile.TemporaryDirectory() as d:
    page.add_init_script("""Object.defineProperty(navigator,'canShare',{configurable:true,value:({files}={})=>!!files?.length&&files.every(f=>f instanceof File&&f.size>0)});Object.defineProperty(navigator,'share',{configurable:true,value:async({files})=>{window.__miShared=files.map(f=>({name:f.name,type:f.type,size:f.size}));}});""")
    page.goto('http://127.0.0.1:18766/')
    page.locator('#password').fill('test-private-password');page.locator('#login button').click();page.locator('#uploadBatch').wait_for()
-   # The material action row and card tools must remain horizontally scrollable at phone width.
-   toolbar=page.locator('#materialsPane > .header > .actions');expect(toolbar).to_be_visible();assert toolbar.evaluate('(e)=>e.scrollWidth>e.clientWidth')
-   toolbar.evaluate('(e)=>{e.scrollLeft=e.scrollWidth}');assert toolbar.evaluate('(e)=>e.scrollLeft')>0;toolbar.evaluate('(e)=>{e.scrollLeft=0}')
-   tools=page.locator('.card .tools').first;expect(tools).to_be_visible();assert tools.evaluate('(e)=>e.scrollWidth>e.clientWidth')
-   tools.evaluate('(e)=>{e.scrollLeft=e.scrollWidth}');assert tools.evaluate('(e)=>e.scrollLeft')>0;tools.evaluate('(e)=>{e.scrollLeft=0}')
-   print('MOBILE TOOLBAR SCROLL PASS: top actions and material card controls are reachable horizontally')
+   # All card actions and the always-visible delete button fit without horizontal scroll.
+   for width in (320,390):
+    page.set_viewport_size({'width':width,'height':844})
+    toolbar=page.locator('#materialsPane > .header > .actions');expect(toolbar).to_be_visible();assert toolbar.evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
+    card=page.locator('.card').first;expect(card).to_be_visible()
+    tools=card.locator('.tools');assert tools.evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
+    assert card.evaluate("""e=>{const r=e.getBoundingClientRect(),x=e.querySelector('.trash-x').getBoundingClientRect();return x.left>=r.left&&x.right<=r.right&&x.top>=r.top&&x.bottom<=r.bottom&&x.width>=40&&x.height>=40&&r.left>=0&&r.right<=innerWidth&&getComputedStyle(e.querySelector('.trash-x')).position==='absolute'}""")
+    assert card.evaluate("""e=>[...e.querySelectorAll('.tools button')].every(b=>{const r=b.getBoundingClientRect(),c=e.getBoundingClientRect();return r.left>=c.left-1&&r.right<=c.right+1})""")
+   print('MOBILE TOOLBAR FIT PASS: all card controls and fixed X fit at both 320px and 390px')
    page.locator('#uploadBatch').click()
    png=base64.b64decode('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jkBcAAAAASUVORK5CYII=')
    page.locator('dialog input[type=file]').set_input_files([{'name':'test-one.png','mimeType':'image/png','buffer':png},{'name':'test-two.png','mimeType':'image/png','buffer':png}])
    page.locator('dialog input[list=categoryChoices]').fill('封面截图测试')
    page.get_by_role('button',name='上传并归类').click();page.locator('dialog').wait_for(state='hidden')
    assert page.locator('.card').count()==2
+   # Simulate a slow network: small per-item request must update visible state before confirmation.
+   page.evaluate("""()=>{const real=window.fetch.bind(window);window.fetch=(url,opts)=>{if(url==='/api/items/mark'||(url==='/api/items/delete'&&JSON.parse(opts.body).compact)){window.__miQuick={url,body:JSON.parse(opts.body)};return new Promise(resolve=>{window.__miRelease=(fail=false)=>resolve(fail?new Response(JSON.stringify({error:'test failure'}),{status:503}):real(url,opts))})}return real(url,opts)}}""")
+   card=page.locator('.card').filter(has_text='test-one');other=page.locator('.card').filter(has_text='test-two')
+   other.evaluate('e=>e.dataset.retained="yes"')
+   card.get_by_role('button',name='♡ 喜欢',exact=True).click()
+   expect(card.get_by_role('button',name='♥ 已喜欢')).to_be_visible()
+   assert page.evaluate('window.__miQuick.url')=='/api/items/mark'
+   assert set(page.evaluate('window.__miQuick.body'))=={'id','status'}
+   expect(other).to_have_attribute('data-retained','yes')
+   page.evaluate('window.__miRelease()');expect(page.locator('#toast')).to_contain_text('喜欢')
+   expect(card.get_by_role('button',name='♥ 已喜欢')).to_be_enabled()
+   card.get_by_role('button',name='☆ 封面').click();expect(card.locator('.cover-tag')).to_be_visible()
+   page.evaluate('window.__miRelease(true)');expect(page.locator('#toast')).to_contain_text('已恢复')
+   expect(card.locator('.cover-tag')).to_have_count(0)
+   card.get_by_role('button',name='移入回收站').click();expect(card).to_have_count(0)
+   assert page.evaluate('window.__miQuick.body.compact') is True
+   page.evaluate('window.__miRelease()');expect(page.locator('#toast')).to_contain_text('已移入回收站')
+   page.locator('#nav button').filter(has_text='回收站').click();expect(card).to_be_visible()
+   card.get_by_role('button',name='恢复').click();expect(card).to_have_count(0)
+   page.reload();page.locator('#category').select_option('封面截图测试');expect(card.get_by_role('button',name='♥ 已喜欢')).to_be_visible()
+   assert page.request.post('http://127.0.0.1:18766/api/items/mark',data={'id':'anything','cover':True},headers={'X-Mi-Request':'1','Origin':'https://other.example'}).status==403
+   unauth=browser.new_context();assert unauth.request.post('http://127.0.0.1:18766/api/items/mark',data={'id':'anything','cover':True},headers={'X-Mi-Request':'1','Origin':'http://127.0.0.1:18766'}).status==401;unauth.close()
+   print('FAST ACTION PASS: instant marking/delete under delayed network; unchanged card retained; rollback; reload persistence; origin/auth checks')
    # Verify desktop X actually removes the selected card and restores it from the recycle bin.
    desktop=browser.new_page(viewport={'width':1280,'height':900},storage_state=page.context.storage_state())
    desktop.goto('http://127.0.0.1:18766/');card=desktop.locator('.card').filter(has_text='test-one');expect(card).to_be_visible();card.get_by_role('button',name='移入回收站').click();expect(card).to_have_count(0)
