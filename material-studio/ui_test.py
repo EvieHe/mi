@@ -26,13 +26,23 @@ with tempfile.TemporaryDirectory() as d:
    page.locator('dialog input[list=categoryChoices]').fill('封面截图测试')
    page.get_by_role('button',name='上传并归类').click();page.locator('dialog').wait_for(state='hidden')
    assert page.locator('.card').count()==2
+   # Verify desktop X actually removes the selected card and restores it from the recycle bin.
+   desktop=browser.new_page(viewport={'width':1280,'height':900},storage_state=page.context.storage_state())
+   desktop.goto('http://127.0.0.1:18766/');card=desktop.locator('.card').filter(has_text='test-one');expect(card).to_be_visible();card.get_by_role('button',name='移入回收站').click();expect(card).to_have_count(0)
+   desktop.locator('#nav button').filter(has_text='回收站').click();expect(card).to_be_visible();card.get_by_role('button',name='恢复').click();expect(card).to_have_count(0)
+   desktop.locator('#nav button').filter(has_text='全部素材').click();expect(card).to_be_visible();desktop.close()
+   print('DESKTOP X PASS: move to recycle bin and restore the original card')
+   page.reload();page.locator('#uploadBatch').wait_for();page.locator('#category').select_option('封面截图测试');expect(page.locator('.card')).to_have_count(2)
    page.locator('#selectMode').click();page.locator('#selectAll').click();page.locator('#bulkCover').click();page.locator('#bulk').wait_for(state='hidden');assert page.locator('.cover-tag').count()==2
    page.get_by_role('button',name='可做封面').first.click();assert page.locator('.card').count()==2
    page.reload();page.locator('#uploadBatch').wait_for();page.locator('#category').select_option('封面截图测试');assert page.locator('.card').count()==2 and page.locator('.cover-tag').count()==2
    page.on('dialog',lambda d:d.accept())
-   page.locator('.card .image').first.click();page.get_by_role('button',name='删除素材').click();page.locator('dialog').wait_for(state='hidden');assert page.locator('.card').count()==1
+   page.locator('.card .image').first.click();page.locator('dialog').get_by_role('button',name='移入回收站').click();page.locator('dialog').wait_for(state='hidden');assert page.locator('.card').count()==1
    page.locator('#selectMode').click();page.locator('#selectAll').click();page.locator('#bulkDelete').click();page.locator('#bulk').wait_for(state='hidden');assert page.locator('.card').count()==0
+   page.locator('#nav button').filter(has_text='回收站').click();expect(page.locator('.card')).to_have_count(2)
+   page.locator('#selectMode').click();page.locator('#selectAll').click();page.locator('#bulkPurge').click();page.locator('#bulk').wait_for(state='hidden');expect(page.locator('.card')).to_have_count(0)
    page.reload();page.locator('#uploadBatch').wait_for();assert page.locator('.card').count()==6
+   print('MOBILE TRASH PASS: detail move, batch move and confirmed permanent purge')
    expect(page.locator('#storageInfo')).to_contain_text('素材库已用',timeout=10000)
    page.locator('#postsTab').click();page.locator('#newPost').click();page.locator('dialog input.field').first.fill('测试成品帖子');page.locator('dialog textarea').fill('测试发布正文');page.locator('dialog input.field').nth(1).fill('小橘猫,封面');page.locator('dialog input[type=file]').set_input_files([{'name':'post-one.png','mimeType':'image/png','buffer':png},{'name':'post-two.png','mimeType':'image/png','buffer':png}]);page.get_by_role('button',name='保存帖子').click();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
    with page.expect_download() as result:page.get_by_role('link',name='下载全部图片').click()
