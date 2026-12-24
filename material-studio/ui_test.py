@@ -116,5 +116,25 @@ with tempfile.TemporaryDirectory() as d:
    page.reload();expect(page.locator('#draftState')).to_contain_text('最终稿已提交')
    page.locator('#materialsTab').click();expect(page.locator('#uploadBatch')).to_be_visible()
    print('REVIEW UI PASS: compact mobile table, paste, edited text, decisions, submit, persistence, materials navigation')
+   # Loading a separate tab must not fetch the full catalog or its images.
+   fast=browser.new_page(viewport={'width':390,'height':844},storage_state=page.context.storage_state())
+   requests=[]
+   fast.on('request',lambda request:requests.append(request.url))
+   fast.goto('http://127.0.0.1:18766/#drafts')
+   expect(fast.locator('#draftState')).to_contain_text('最终稿已提交')
+   assert not any('/api/items' in u or '/api/images/' in u for u in requests)
+   fast.locator('#materialsTab').click()
+   expect(fast.locator('.card')).to_have_count(6)
+   assert any('/api/items?compact=1' in u for u in requests)
+   # Seed a larger isolated catalog to check progressive rendering and full-filter selection.
+   original=fast.request.get('http://127.0.0.1:18766/api/items').json()
+   extra=[{'id':'perf-'+str(i),'text':'performance sample '+str(i),'category':'性能验证','status':'pending','created':i} for i in range(51)]
+   assert fast.request.put('http://127.0.0.1:18766/api/items',data=original+extra,headers={'Origin':'http://127.0.0.1:18766','X-Mi-Request':'1'}).status==200
+   fast.reload();expect(fast.locator('.card')).to_have_count(24)
+   fast.locator('#loadMoreMaterials').click();expect(fast.locator('.card')).to_have_count(48)
+   fast.locator('#category').select_option('性能验证');expect(fast.locator('.card')).to_have_count(24)
+   fast.locator('#selectMode').click();fast.locator('#selectAll').click();expect(fast.locator('#selectedCount')).to_contain_text('51')
+   fast.close()
+   print('PERFORMANCE UI PASS: no catalog requests on drafts, compact catalog, 24-card pages and full-filter select')
    browser.close()
  finally:p.terminate();p.wait()

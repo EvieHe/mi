@@ -105,6 +105,27 @@ with tempfile.TemporaryDirectory() as t:
         final=json.loads(r[1])['item'];assert final['status']=='submitted' and final['revision']==2 and len(final['final']['rows'])==1 and final['final']['rows'][0]['text']=='修改后保留'
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert json.loads(req('/api/reviews',cookie=c3)[1])['items'][0]==final
+        # Legacy inline images must be read on demand, without changing stored bytes.
+        original=json.loads(req('/api/items',cookie=c3)[1])
+        legacy={'id':'legacy-inline','text':'legacy screenshot','image':'data:image/png;base64,'+base64.b64encode(png).decode()}
+        assert req('/api/items',original+[legacy],c3,method='PUT')[0]==200
+        compact=json.loads(req('/api/items?compact=1',cookie=c3)[1]);ref=compact[-1]['image']
+        assert ref.startswith('/api/legacy-image/') and len(ref)<160 and req(ref)[0]==401
+        assert req(ref,cookie=c3)[1]==png
+        compact[-1]['notes']='edited'
+        assert req('/api/items',compact,c3,method='PUT')[0]==200
+        assert json.loads(req('/api/items',cookie=c3)[1])[-1]['image']==legacy['image']
+        bad=json.loads(req('/api/items?compact=1',cookie=c3)[1])
+        bad[-1]['image']=ref.replace(ref.split('/')[3],'0'*64)
+        assert req('/api/items',bad,c3,method='PUT')[0]==409
+        assert req('/api/items/delete',{'ids':['legacy-inline'],'compactData':True},c3)[0]==200
+        assert req(ref,cookie=c3)[1]==png
+        trs=json.loads(req('/api/items/trash?compact=1',cookie=c3)[1])['items']
+        assert next(i for i in trs if i['id']=='legacy-inline')['image']==ref
+        assert req('/api/items/restore',{'ids':['legacy-inline'],'compactData':True},c3)[0]==200
+        assert req(ref,cookie=c3)[1]==png
+        assert req('/api/items',original,c3,method='PUT')[0]==200
+        print('PASS: compact catalog, authenticated legacy image on demand, original image bytes preserved, stale refs rejected')
         print('PASS: authenticated review drafts, validation, revision conflicts, edited final snapshot, and restart persistence')
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401

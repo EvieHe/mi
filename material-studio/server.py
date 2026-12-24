@@ -44,6 +44,15 @@ def init():
             salt=secrets.token_bytes(24)
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
 
+def legacy_ref(item):
+    image=item.get('image')
+    if isinstance(image,str) and image.startswith('data:image/'):
+        return '/api/legacy-image/'+hashlib.sha256(image.encode()).hexdigest()+'/'+quote(item['id'],safe='')
+    return None
+
+def compact_items(items):
+    return [dict(i,image=ref) if (ref:=legacy_ref(i)) else i for i in items]
+
 def image_valid(mime,data):
     return (mime=='image/png' and data.startswith(b'\x89PNG\r\n\x1a\n')) or (mime=='image/jpeg' and data.startswith(b'\xff\xd8\xff')) or (mime=='image/webp' and data[:4]==b'RIFF' and data[8:12]==b'WEBP') or (mime=='image/gif' and data[:6] in (b'GIF87a',b'GIF89a'))
 def write_image(c,mime,data):
@@ -175,7 +184,7 @@ class Handler(BaseHTTPRequestHandler):
             return
         if path=='/api/items/trash':
             with db() as c:rows=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
-            return self.reply(200,{'items':rows})
+            return self.reply(200,{'items':compact_items(rows) if parse_qs(urlsplit(self.path).query).get('compact')==['1'] else rows})
         if path=='/api/storage':
             disk=shutil.disk_usage(DB.parent)
             with db() as c:
@@ -210,6 +219,23 @@ class Handler(BaseHTTPRequestHandler):
                 except (ValueError,TypeError):return self.error(404,'not found')
             if image.startswith('/api/images/'):path=image
             else:return self.error(404,'not found')
+        if path.startswith('/api/legacy-image/'):
+            parts=path[len('/api/legacy-image/'):].split('/',1)
+            if len(parts)!=2 or not re.fullmatch('[a-f0-9]{64}',parts[0]):return self.error(404,'not found')
+            key,item_id=parts
+            with db() as c:
+                items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+                item=next((i for i in items if i['id']==item_id),None)
+                if item is None:
+                    row=c.execute('SELECT payload FROM mi_trash WHERE id=?',(item_id,)).fetchone()
+                    item=json.loads(row[0]) if row else None
+            image=item.get('image','') if item else ''
+            if not isinstance(image,str) or not image.startswith('data:image/') or hashlib.sha256(image.encode()).hexdigest()!=key:return self.error(404,'not found')
+            try:
+                head,raw=image.split(',',1);mime=head[5:].split(';',1)[0]
+                if mime not in ('image/jpeg','image/png','image/webp','image/gif'):raise ValueError()
+                return self.send(200,base64.b64decode(raw,validate=True),mime)
+            except (ValueError,TypeError):return self.error(404,'not found')
         if path.startswith('/api/images/'):
             key=path.rsplit('/',1)[-1]
             if not re.fullmatch('[a-f0-9]{64}',key):return self.error(404,'not found')
@@ -218,6 +244,7 @@ class Handler(BaseHTTPRequestHandler):
             return self.send(200,row[1],row[0])
         if path=='/api/items':
             with db() as c:payload=c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0]
+            if parse_qs(urlsplit(self.path).query).get('compact')==['1']:return self.reply(200,compact_items(json.loads(payload)))
             return self.send(200,payload.encode())
         return self.file(path.lstrip('/'))
     def agent_post(self):
@@ -371,7 +398,7 @@ class Handler(BaseHTTPRequestHandler):
                     compact=path=='/api/items/delete' and data.get('compact') is True
                     if not compact:trash=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
                 if compact:return self.reply(200,{'ok':True,'changed':len(changed)})
-                return self.reply(200,{'ok':True,'changed':len(changed),'items':items,'trash':trash})
+                return self.reply(200,{'ok':True,'changed':len(changed),'items':compact_items(items) if data.get('compactData') is True else items,'trash':compact_items(trash) if data.get('compactData') is True else trash})
             if path=='/api/auth/login':
                 username=data.get('username');p=data.get('password');remember=data.get('remember') is True
                 if not isinstance(username,str) or len(username)>128 or not password_ok(p):return self.error(400,'请输入用户名和密码')
@@ -416,6 +443,13 @@ class Handler(BaseHTTPRequestHandler):
             with db() as c:
                 deleted={row[0] for row in c.execute('SELECT id FROM mi_deleted')}
                 if any(i['id'] in deleted for i in data):return self.error(409,'有素材已在其他设备删除，请刷新后再操作')
+                if any(isinstance(i.get('image'),str) and i['image'].startswith('/api/legacy-image/') for i in data):
+                    old={i['id']:i for i in json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])}
+                    for i in data:
+                        if isinstance(i.get('image'),str) and i['image'].startswith('/api/legacy-image/'):
+                            prev=old.get(i['id'])
+                            if not prev or legacy_ref(prev)!=i['image']:return self.error(409,'原图已在其他设备修改，请刷新后重试')
+                            i['image']=prev['image']
                 c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(data,ensure_ascii=False),))
         return self.reply(200,{'ok':True})
     def log_message(self,format,*args): print(self.address_string(),format%args,flush=True)
