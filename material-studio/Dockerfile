@@ -1,5 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
+RUN pip install --no-cache-dir Pillow==12.0.0
 COPY server.py seed.json ./
 COPY static ./static
 ENV BIND=0.0.0.0 PORT=8765 MI_DB=/data/mi.sqlite3 PYTHONUNBUFFERED=1

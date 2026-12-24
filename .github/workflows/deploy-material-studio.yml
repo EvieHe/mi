@@ -35,7 +35,9 @@ jobs:
         env:
           MI_PASSWORD: preflight-only-not-a-production-secret
       - name: Test isolated session and Agent APIs
-        run: python3 test_auth.py
+        run: |
+          python3 -m pip install Pillow==12.0.0
+          python3 test_auth.py
       - name: Test mobile and desktop review workflows
         run: |
           pip install playwright

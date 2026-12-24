@@ -2,10 +2,15 @@ from http.server import ThreadingHTTPServer, BaseHTTPRequestHandler
 from pathlib import Path
 from http.cookies import SimpleCookie, CookieError
 from urllib.parse import urlsplit, unquote, quote, parse_qs
-import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil, tempfile, zipfile, uuid
+import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil, tempfile, zipfile, uuid, io, sys
 from collections import defaultdict, deque
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
+if (ROOT/'thumb-vendor').is_dir():sys.path.insert(0,str(ROOT/'thumb-vendor'))
+from PIL import Image, ImageOps
+Image.MAX_IMAGE_PIXELS=40_000_000
+THUMB_SIZE=420
+THUMB_LOCK=threading.Lock()
 DB=Path(os.getenv('MI_DB',str(ROOT/'data'/'mi.sqlite3')))
 USER=os.getenv('MI_USER','mi')
 PORT=int(os.getenv('PORT','8765'))
@@ -34,6 +39,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS mi_trash (id TEXT PRIMARY KEY, payload TEXT NOT NULL, trashed_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_thumbnails (id TEXT PRIMARY KEY, image BLOB NOT NULL, created INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_review_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
@@ -82,6 +88,28 @@ def gc_images(c,images,items=None):
     used=used_images(c,items)
     keys={i.rsplit('/',1)[-1] for i in images if isinstance(i,str) and i not in used and re.fullmatch('/api/images/[a-f0-9]{64}',i)}
     c.executemany('DELETE FROM mi_images WHERE id=?',[(k,) for k in keys])
+    c.executemany('DELETE FROM mi_thumbnails WHERE id=?',[(k,) for k in keys])
+def thumbnail(data,key=None):
+    # Deterministic, bounded lazy derivative. Never modify the original.
+    key=key or hashlib.sha256(data).hexdigest()
+    with THUMB_LOCK:
+        with db() as c:
+            hit=c.execute('SELECT image FROM mi_thumbnails WHERE id=?',(key,)).fetchone()
+        if hit:return hit[0]
+        with Image.open(io.BytesIO(data)) as im:
+            if im.width*im.height>Image.MAX_IMAGE_PIXELS:raise ValueError('图片像素过大')
+            im.seek(0)
+            im=ImageOps.exif_transpose(im)
+            im.thumbnail((THUMB_SIZE,THUMB_SIZE),Image.Resampling.LANCZOS)
+            im=im.convert('RGBA' if ('A' in im.getbands() or 'transparency' in im.info) else 'RGB')
+            buf=io.BytesIO();im.save(buf,format='WEBP',quality=72,method=4);out=buf.getvalue()
+        # Limit cache to 1000 entries and avoid writing on a low-disk server.
+        if shutil.disk_usage(DB.parent).free>MIN_DISK_FREE+len(out):
+            with db() as c:
+                c.execute('INSERT OR IGNORE INTO mi_thumbnails VALUES (?,?,?)',(key,out,int(time.time())))
+                c.execute('DELETE FROM mi_thumbnails WHERE id IN (SELECT id FROM mi_thumbnails ORDER BY created DESC,rowid DESC LIMIT -1 OFFSET 1000)')
+        return out
+
 def post_fields(data):
     title=data.get('title','');body=data.get('body','');tags=data.get('tags',[])
     if not isinstance(title,str) or not 1<=len(title.strip())<=200 or not isinstance(body,str) or len(body)>12000 or not isinstance(tags,list) or len(tags)>30 or any(not isinstance(t,str) or len(t)>100 for t in tags):raise ValueError('请填写帖子标题，检查正文及标签长度')
@@ -292,10 +320,18 @@ class Handler(BaseHTTPRequestHandler):
         if not identity:self.error(401,'请先登录');return False
         if identity[1]:self.error(403,'请先设置新密码');return False
         return True
+    def image_reply(self,mime,data,key=None):
+        if parse_qs(urlsplit(self.path).query).get('thumb')==['1']:
+            try:return self.send(200,thumbnail(data,key),'image/webp')
+            except (OSError,ValueError,Image.DecompressionBombError):return self.error(422,'无法预览原图')
+        return self.send(200,data,mime)
     def file(self,path):
         p=(STATIC/path).resolve()
         if STATIC not in p.parents or not p.is_file():return self.error(404,'not found')
-        return self.send(200,p.read_bytes(),mimetypes.guess_type(p.name)[0] or 'application/octet-stream')
+        mime=mimetypes.guess_type(p.name)[0] or 'application/octet-stream'
+        data=p.read_bytes()
+        if mime in ('image/jpeg','image/png','image/webp','image/gif'):return self.image_reply(mime,data)
+        return self.send(200,data,mime)
     def same_origin(self):
         # All state-changing browser requests require a same-origin JSON fetch and custom header.
         return self.headers.get('Origin')==ORIGIN and self.headers.get('X-Mi-Request')=='1' and self.headers.get('Sec-Fetch-Site') in (None,'same-origin','none')
@@ -450,7 +486,7 @@ class Handler(BaseHTTPRequestHandler):
                 try:
                     head,raw=image.split(',',1);mime=head[5:].split(';',1)[0]
                     if mime not in ('image/jpeg','image/png','image/webp','image/gif'):raise ValueError()
-                    return self.send(200,base64.b64decode(raw,validate=True),mime)
+                    return self.image_reply(mime,base64.b64decode(raw,validate=True))
                 except (ValueError,TypeError):return self.error(404,'not found')
             if image.startswith('/api/images/'):path=image
             else:return self.error(404,'not found')
@@ -469,14 +505,14 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 head,raw=image.split(',',1);mime=head[5:].split(';',1)[0]
                 if mime not in ('image/jpeg','image/png','image/webp','image/gif'):raise ValueError()
-                return self.send(200,base64.b64decode(raw,validate=True),mime)
+                return self.image_reply(mime,base64.b64decode(raw,validate=True))
             except (ValueError,TypeError):return self.error(404,'not found')
         if path.startswith('/api/images/'):
             key=path.rsplit('/',1)[-1]
             if not re.fullmatch('[a-f0-9]{64}',key):return self.error(404,'not found')
             with db() as c: row=c.execute('SELECT mime,image FROM mi_images WHERE id=?',(key,)).fetchone()
             if not row:return self.error(404,'not found')
-            return self.send(200,row[1],row[0])
+            return self.image_reply(row[0],row[1],key)
         if path=='/api/items':
             with db() as c:payload=c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0]
             if parse_qs(urlsplit(self.path).query).get('compact')==['1']:return self.reply(200,compact_items(json.loads(payload)))

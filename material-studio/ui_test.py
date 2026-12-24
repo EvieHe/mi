@@ -1,3 +1,4 @@
+import re
 from pathlib import Path
 import time,tempfile,subprocess,os,sys,base64,urllib.request,shutil
 from playwright.sync_api import sync_playwright, expect
@@ -73,6 +74,8 @@ with tempfile.TemporaryDirectory() as d:
    print('MOBILE TRASH PASS: detail move, batch move and confirmed permanent purge')
    expect(page.locator('#storageInfo')).to_contain_text('素材库已用',timeout=10000)
    page.locator('#postsTab').click();page.locator('#newPost').click();page.locator('dialog input.field').first.fill('测试成品帖子');page.locator('dialog textarea').fill('测试发布正文');page.locator('dialog input.field').nth(1).fill('小橘猫,封面');page.locator('dialog input[type=file]').set_input_files([{'name':'post-one.png','mimeType':'image/png','buffer':png},{'name':'post-two.png','mimeType':'image/png','buffer':png}]);page.get_by_role('button',name='保存帖子').click();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
+   expect(page.locator('.post-gallery img').first).to_have_attribute('src',re.compile(r'\?thumb=1$'))
+   assert not page.locator('.post-gallery a').first.get_attribute('href').endswith('?thumb=1')
    page.get_by_role('button',name='保存到相册',exact=True).click()
    for _ in range(100):
     if page.evaluate("() => window.__miShared?.length===2 || [...document.querySelectorAll('button')].some(b=>b.textContent==='图片已就绪，再点保存')"):break
@@ -169,7 +172,7 @@ with tempfile.TemporaryDirectory() as d:
    page.locator('#nav button').filter(has_text='已入库').click()
    expect(page.locator('.card')).to_have_count(5)
    print('REVIEW UI PASS: compact mobile table, paste, edited text, decisions, submit, persistence, materials navigation')
-   # Loading a separate tab must not fetch the full catalog or its images.
+   # Loading a separate tab must only request review thumbnails, not full original images.
    fast=browser.new_page(viewport={'width':390,'height':844},storage_state=page.context.storage_state())
    requests=[]
    fast.on('request',lambda request:requests.append(request.url))
@@ -178,6 +181,7 @@ with tempfile.TemporaryDirectory() as d:
    expect(fast.locator('.review-original img')).to_have_count(2)
    expected=fast.locator('.review-original img').evaluate_all('xs=>xs.map(x=>x.getAttribute("src"))')
    assert not any('/api/items' in u or '/api/catalog' in u for u in requests)
+   assert all(path.endswith('?thumb=1') for path in expected)
    assert all(any(u.endswith(path) for path in expected) for u in requests if '/api/images/' in u)
    fast.locator('#materialsTab').click()
    expect(fast.locator('.card')).to_have_count(6)

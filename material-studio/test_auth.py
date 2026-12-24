@@ -223,6 +223,20 @@ with tempfile.TemporaryDirectory() as t:
         assert req(ref,cookie=c3)[1]==png
         assert req('/api/items',original,c3,method='PUT')[0]==200
         print('PASS: compact catalog, authenticated legacy image on demand, original image bytes preserved, stale refs rejected')
+        from PIL import Image
+        large=io.BytesIO();Image.new('RGB',(1500,1100),'#bd8a62').save(large,format='PNG');full=large.getvalue()
+        raw=urllib.request.Request(base+'/api/images',data=full,headers={'Content-Type':'image/png','Origin':base,'X-Mi-Request':'1','Cookie':c3})
+        with urllib.request.urlopen(raw) as rr:large_ref=json.loads(rr.read())['image']
+        assert req(large_ref+'?thumb=1')[0]==401
+        result=req(large_ref+'?thumb=1',cookie=c3)
+        assert result[0]==200 and result[2]['Content-Type']=='image/webp'
+        preview=result[1]
+        assert max(Image.open(io.BytesIO(preview)).size)==420 and len(preview)<len(full)
+        assert req(large_ref+'?thumb=1',cookie=c3)[1]==preview
+        assert req(large_ref,cookie=c3)[1]==full
+        with sqlite3.connect(env['MI_DB']) as conn:assert conn.execute('SELECT count(*) FROM mi_thumbnails WHERE id=?',(large_ref.rsplit('/',1)[1],)).fetchone()[0]==1
+        print('PASS: authenticated 420px thumbnail, cache reuse and byte-exact original')
+
         print('PASS: authenticated review drafts, validation, revision conflicts, edited final snapshot, and restart persistence')
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401
