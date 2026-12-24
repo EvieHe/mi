@@ -128,6 +128,27 @@ def review_image(c,row):
         raise ValueError('审核原图不存在')
     return value
 
+def review_options(value,field):
+    limit=300 if field=='titleOptions' else 3000
+    if not isinstance(value,list) or len(value)>12:raise ValueError('标题或正文候选最多12项')
+    result=[]
+    for v in value:
+        if not isinstance(v,str) or not v.strip() or len(v)>limit:raise ValueError('候选内容为空或过长')
+        v=v.strip()
+        if v not in result:result.append(v)
+    return result
+
+def review_option_fields(data,old,merge=False):
+    out={}
+    for field in ('titleOptions','bodyOptions'):
+        prev=old.get(field,[])
+        if field not in data:
+            if prev:out[field]=prev
+            continue
+        incoming=review_options(data[field],field)
+        out[field]=review_options(list(dict.fromkeys(prev+incoming)),field) if merge else incoming
+    return out
+
 def save_review(c,data,agent=False):
     key=data.get('id')
     if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9-]{36}',key):raise ValueError('稿件编号无效')
@@ -158,6 +179,7 @@ def save_review(c,data,agent=False):
     if agent and any(r['status']!='pending' for r in old.get('rows',[])):raise ReviewConflict('已有人工审核，不允许 Agent 整稿覆盖；请使用补图接口')
     if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
     item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
+    item.update(review_option_fields(data,old))
     if submit:item['final']={'title':title,'body':body,'tags':tags,'rows':[r for r in clean if r['status']=='adopt']}
     elif old.get('final'):item['final']=old['final']
     c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
@@ -250,6 +272,13 @@ class Handler(BaseHTTPRequestHandler):
                         if not row:raise ValueError('稿件不存在')
                         item=json.loads(row[0])
                         if item['revision']!=entry.get('revision') or item['status']=='submitted':raise ReviewConflict('稿件已修改或已提交')
+                        if path=='/api/agent/reviews/options':
+                            if not {'titleOptions','bodyOptions'} & entry.keys() or set(entry)-{'id','revision','titleOptions','bodyOptions'}:raise ValueError('仅允许补充标题或正文候选')
+                            item.update(review_option_fields(entry,item,merge=True))
+                            item['revision']+=1;item['updated']=int(time.time())
+                            c.execute('UPDATE mi_reviews SET payload=?,updated=? WHERE id=?',(json.dumps(item,ensure_ascii=False),item['updated'],item['id']))
+                            items.append(item)
+                            continue
                         patches=entry.get('rows')
                         if not isinstance(patches,list) or not 1<=len(patches)<=60:raise ValueError('补图列表格式错误')
                         for patch in patches:
@@ -420,7 +449,7 @@ class Handler(BaseHTTPRequestHandler):
     def do_POST(self):
         path=urlsplit(self.path).path
         if path=='/api/agent/posts':return self.agent_post()
-        if path in ('/api/agent/reviews','/api/agent/reviews/images'):return self.agent_review(path)
+        if path in ('/api/agent/reviews','/api/agent/reviews/images','/api/agent/reviews/options'):return self.agent_review(path)
         if not self.same_origin():return self.error(403,'请求来源不正确')
         if path=='/api/images':
             if not self.require():return
@@ -438,7 +467,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError as e:return self.error(507,str(e))
                 except ValueError as e:return self.error(400,str(e))
             return self.reply(200,{'image':image})
-        try:data=self.payload(65536 if path in ('/api/items/delete','/api/items/restore','/api/items/purge','/api/posts','/api/reviews') else 8192)
+        try:data=self.payload(512*1024 if path=='/api/reviews' else 65536 if path in ('/api/items/delete','/api/items/restore','/api/items/purge','/api/posts') else 8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:

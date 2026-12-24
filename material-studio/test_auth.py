@@ -100,11 +100,13 @@ with tempfile.TemporaryDirectory() as t:
         saved=json.loads(r[1])['item'];assert saved['revision']==1 and saved['status']=='draft'
         assert req('/api/reviews',draft,c3)[0]==409
         saved['submit']=True;assert req('/api/reviews',saved,c3)[0]==400
-        saved['rows'][0]['status']='adopt';saved['rows'][0]['text']='修改后保留'
+        saved['rows'][0]['status']='adopt';saved['rows'][0]['text']='修改后保留';saved['titleOptions']=['原题','候选标题'];saved['bodyOptions']=['正文候选'];saved['title']='用户自定义标题'
         r=req('/api/reviews',saved,c3);assert r[0]==200
         final=json.loads(r[1])['item'];assert final['status']=='submitted' and final['revision']==2 and len(final['final']['rows'])==1 and final['final']['rows'][0]['text']=='修改后保留'
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
         assert json.loads(req('/api/reviews',cookie=c3)[1])['items'][0]==final
+        assert final['titleOptions']==['原题','候选标题'] and final['bodyOptions']==['正文候选']
+        assert final['final']['title']=='用户自定义标题' and 'titleOptions' not in final['final'] and 'bodyOptions' not in final['final']
         # Scoped direct agent API: batch creation, all-or-nothing conflict, image linkage and review preservation.
         def ar(path,data=None,token=None):
             headers={'Authorization':'Bearer '+(token or 'x'*43)}
@@ -136,6 +138,23 @@ with tempfile.TemporaryDirectory() as t:
         updated=json.loads(ar('/api/agent/reviews/images',{'items':[patch]},token)[1])['items'][0]
         assert updated['rows'][0]['status']=='adopt' and updated['rows'][0]['image']==bb['rows'][0]['image']
         assert ar('/api/agent/reviews/images',{'items':[patch]},token)[0]==409
+        # Agent may supplement choices even after human row review; selected text and final state stay unchanged.
+        assert ar('/api/agent/reviews/options',{'items':[]})[0]==401
+        options={'id':updated['id'],'revision':updated['revision'],'titleOptions':['备选A','备选A','备选B'],'bodyOptions':['正文候选1']}
+        status,raw=ar('/api/agent/reviews/options',{'items':[options]},token);assert status==200,(status,raw)
+        newer=json.loads(raw)['items'][0]
+        assert newer['titleOptions']==['备选A','备选B'] and newer['bodyOptions']==['正文候选1']
+        assert newer['title']==updated['title'] and newer['body']==updated['body'] and newer['rows']==updated['rows']
+        assert ar('/api/agent/reviews/options',{'items':[options]},token)[0]==409
+        invalid=dict(options,revision=newer['revision'],title='覆盖标题')
+        assert ar('/api/agent/reviews/options',{'items':[invalid]},token)[0]==400
+        invalid=dict(options,revision=newer['revision'],titleOptions=['x'*301])
+        assert ar('/api/agent/reviews/options',{'items':[invalid]},token)[0]==400
+        append=dict(options,revision=newer['revision'],titleOptions=['备选B','备选C'])
+        updated=json.loads(ar('/api/agent/reviews/options',{'items':[append]},token)[1])['items'][0]
+        assert updated['titleOptions']==['备选A','备选B','备选C']
+        assert ar('/api/agent/reviews/options',{'items':[{'id':final['id'],'revision':final['revision'],'titleOptions':['不允许修改']}]},token)[0]==409
+        print('PASS: review copy options, append-only Agent patches, user selection preservation and submitted protection')
         updated['submit']=True
         assert ar('/api/agent/reviews',{'items':[updated]},token)[0]==409
         assert req('/api/review-token',{'revoke':True},c3)[0]==200
