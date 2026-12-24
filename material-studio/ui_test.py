@@ -17,6 +17,18 @@ with tempfile.TemporaryDirectory() as d:
    page.add_init_script("""Object.defineProperty(navigator,'canShare',{configurable:true,value:({files}={})=>!!files?.length&&files.every(f=>f instanceof File&&f.size>0)});Object.defineProperty(navigator,'share',{configurable:true,value:async({files})=>{window.__miShared=files.map(f=>({name:f.name,type:f.type,size:f.size}));}});""")
    page.goto('http://127.0.0.1:18766/')
    page.locator('#password').fill('test-private-password');page.locator('#login button').click();page.locator('#uploadBatch').wait_for()
+   page.locator('#analyticsTab').click()
+   expect(page.locator('#analyticsPane')).to_be_visible()
+   expect(page.locator('#analyticsStatus')).to_contain_text('尚无上报')
+   result=page.evaluate('''async()=>{const r=await fetch('/api/analytics/ingest',{method:'POST',headers:{'Content-Type':'application/json','X-Mi-Request':'1'},body:JSON.stringify({observed_at:Math.floor(Date.now()/1000),scope:'unknown',source:'test',items:[{note_id:'test123',title:'咪的数据测试',metrics:{likes:4,views:10}}]})});return r.status}''')
+   assert result==200
+   page.locator('#analyticsRefresh').click()
+   expect(page.locator('#analyticsTable')).to_contain_text('咪的数据测试')
+   page.locator('#analyticsTable').get_by_role('button',name='详情').click()
+   expect(page.locator('dialog')).to_contain_text('历史数据快照')
+   page.locator('dialog').evaluate('d=>d.close()')
+   page.locator('#materialsTab').click()
+   expect(page.locator('#materialsPane')).to_be_visible()
    # All card actions and the always-visible delete button fit without horizontal scroll.
    for width in (320,390):
     page.set_viewport_size({'width':width,'height':844})
@@ -210,4 +222,5 @@ with tempfile.TemporaryDirectory() as d:
    print('PERFORMANCE UI PASS: no catalog requests on drafts, compact catalog, 24-card pages and full-filter select')
    browser.close()
  finally:p.terminate();p.wait()
+
 

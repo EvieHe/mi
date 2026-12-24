@@ -4,6 +4,7 @@ from http.cookies import SimpleCookie, CookieError
 from urllib.parse import urlsplit, unquote, quote, parse_qs
 import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil, tempfile, zipfile, uuid, io, sys
 from collections import defaultdict, deque
+import analytics
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
 if (ROOT/'thumb-vendor').is_dir():sys.path.insert(0,str(ROOT/'thumb-vendor'))
@@ -50,6 +51,7 @@ def init():
             if not password_ok(p): raise SystemExit('Set a nonempty private bootstrap password.')
             salt=secrets.token_bytes(24)
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
+        analytics.init(c)
         sync_adopted_materials(c)
 
 def legacy_ref(item):
@@ -406,6 +408,44 @@ class Handler(BaseHTTPRequestHandler):
             except ReviewConflict as e:c.rollback();return self.error(409,str(e))
             except (ValueError,TypeError,KeyError,AttributeError) as e:c.rollback();return self.error(400,str(e))
             except OSError as e:c.rollback();return self.error(507,str(e))
+    def analytics_token(self,c):
+        match=re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})',self.headers.get('Authorization',''))
+        return bool(match and c.execute('SELECT 1 FROM mi_analytics_tokens WHERE token_hash=? AND expires>?',(digest(match.group(1)),int(time.time()))).fetchone())
+    def analytics_get(self,path,agent=False):
+        with db() as c:
+            if agent and not self.analytics_token(c):return self.error(401,'数据授权无效或过期')
+            if not agent and not self.require():return
+            q=parse_qs(urlsplit(self.path).query);scope=q.get('scope',['unknown'])[0]
+            try:
+                if path.endswith('/overview'):return self.reply(200,analytics.overview(c,scope))
+                if path.endswith('/history'):return self.reply(200,{'items':analytics.history(c,q.get('note_id',[''])[0],scope)})
+                return self.error(404,'not found')
+            except ValueError as e:return self.error(400,str(e))
+    def analytics_write(self,path,agent=False):
+        with AUTH_LOCK, db() as c:
+            if agent:
+                if not self.analytics_token(c):return self.error(401,'数据授权无效或过期')
+                if not path.endswith('/ingest'):return self.error(404,'not found')
+            elif not self.same_origin():return self.error(403,'请求来源不正确')
+            elif not self.require():return
+            try:
+                data=self.payload(2*1024*1024)
+                if not isinstance(data,dict):raise ValueError('请求格式错误')
+                c.execute('BEGIN IMMEDIATE')
+                if path.endswith('/ingest'):result=analytics.ingest(c,data)
+                elif path.endswith('/bind'):
+                    analytics.bind(c,data);result={'ok':True}
+                elif path.endswith('/token'):
+                    c.execute('DELETE FROM mi_analytics_tokens')
+                    result={'ok':True}
+                    if data.get('revoke') is not True:
+                        token=secrets.token_urlsafe(32);expires=int(time.time())+30*86400
+                        c.execute('INSERT INTO mi_analytics_tokens VALUES (?,?)',(digest(token),expires))
+                        result={'token':token,'expires':expires}
+                else:return self.error(404,'not found')
+                c.commit();return self.reply(200,result)
+            except (ValueError,TypeError,KeyError,OverflowError) as e:
+                c.rollback();return self.error(400,str(e))
     def do_GET(self):
         path=unquote(urlsplit(self.path).path)
         if path=='/healthz':return self.reply(200,{'ok':True})
@@ -414,6 +454,8 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html','/login','/account'):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
+        if path.startswith('/api/agent/analytics/'):return self.analytics_get(path,True)
+        if path.startswith('/api/analytics/'):return self.analytics_get(path)
         if path.startswith('/api/agent/'):
             with db() as c:
                 if not self.review_token(c):return self.error(401,'审核授权无效或过期')
@@ -558,6 +600,8 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:return self.error(507,'服务器空间不足')
     def do_POST(self):
         path=urlsplit(self.path).path
+        if path.startswith('/api/agent/analytics/'):return self.analytics_write(path,True)
+        if path.startswith('/api/analytics/'):return self.analytics_write(path)
         if path=='/api/agent/posts':return self.agent_post()
         if path in ('/api/agent/reviews','/api/agent/reviews/images','/api/agent/reviews/options'):return self.agent_review(path)
         if not self.same_origin():return self.error(403,'请求来源不正确')
@@ -685,7 +729,7 @@ class Handler(BaseHTTPRequestHandler):
                     salt,verifier,_=c.execute('SELECT salt,verifier,must_change FROM mi_auth WHERE id=1').fetchone()
                     if not hmac.compare_digest(derive(old,salt),verifier):return self.error(401,'旧密码不正确')
                     s=secrets.token_bytes(24);c.execute('UPDATE mi_auth SET salt=?,verifier=?,must_change=0 WHERE id=1',(s,derive(new,s)))
-                    c.execute('DELETE FROM mi_sessions');c.execute('DELETE FROM mi_review_tokens');ck=self.issue(c,bool(identity[0]))
+                    c.execute('DELETE FROM mi_sessions');c.execute('DELETE FROM mi_review_tokens');c.execute('DELETE FROM mi_analytics_tokens');ck=self.issue(c,bool(identity[0]))
                 return self.reply(200,{'ok':True},ck)
         return self.error(404,'not found')
     def do_PUT(self):
@@ -716,4 +760,5 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     init()
     ThreadingHTTPServer((os.getenv('BIND','127.0.0.1'),PORT),Handler).serve_forever()
+
 

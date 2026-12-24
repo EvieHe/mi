@@ -67,3 +67,34 @@ Agent 专用令牌不允许改人工审核决定、提交最终稿、删除素�
 
 ### 低分辨率预览
 本地存储的图片统一通过原图 URL 的 `?thumb=1` 参数获得最长边 420px、WebP 质量 72 的工程缩略图，原图仍按原字节保存与下载。缩略图首次访问才创建、按内容散列缓存，限制最多 1000 条，删除原图时同步清理对应缓存。GIF 列表展示首帧，原文件仍可播放；第三方远程 URL 不由服务端拉取。部署使用工作台独立 Pillow 依赖（不修改其他服务）。
+
+
+## 运营数据看板（V1）
+
+在「数据看板」可导入 XiaohongshuSkills 的 `content-data --csv-file` CSV（要求真实原生 `_id`），按数据口径查询全部笔记、互动指标、历史快照、粉丝快照及已绑定成品。未提供的指标显示缺失；不同统计范围不合并。发布以来数据只与同来源前次快照计算变化。
+
+### Agent 上报
+从「数据看板 → Agent 数据授权」生成独立 30 天令牌，安全设置为 `MI_ANALYTICS_TOKEN`。只允许读取运营数据及写入快照，不允许发布、编辑小红书笔记或修改成品；重新生成/撤销/修改工作台密码会使旧令牌失效。指定真实采集时间和统计范围，无法核实的口径使用 unknown，禁止编造数据。通过已确认属于本账号的创作者登录态采集，遇登录失效/验证/风控停止。
+
+- POST /api/agent/analytics/ingest  (Bearer token)
+- GET /api/agent/analytics/overview?scope=lifetime
+- GET /api/agent/analytics/history?scope=lifetime&note_id=真实笔记ID
+- 账号粉丝可随批次提交 `followers`（真实账号总粉丝数）。可以仅上报账号粉丝，items 为空。
+- 每批最多 1000 篇，2MB；同笔记 ID + 采集时间 + 口径 + 来源为唯一快照键。同批校验失败整体回滚。绑定成品及分类需要在工作台详情手工确认；标题不用于自动绑定。
+- 数字字段 impressions/views/likes/saves/comments/shares/follows/danmaku，ctr 为 0～1 或百分号字符串，avg_view_seconds 单位秒；缺失用 null。
+
+示例（仅说明格式，不是实测数据）：
+```json
+{"observed_at":"2026-12-24T18:00:00+08:00","scope":"unknown","source":"agent","items":[{"note_id":"real-note-id","title":"真实标题","published_at":"2026-12-24T10:00:00+08:00","metrics":{"views":123,"likes":5,"follows":null}}]}
+```
+
+### 复用现有 Skill（不复制/重写采集算法）
+上游 https://github.com/white0dew/XiaohongshuSkills 的 `scripts/cdp_publish.py content-data` 实际输出 CSV 和 JSON，存在分页。先在已授权的本地环境验证当前账号及字段，再执行：
+```bash
+python sync_skill_analytics.py --skill-script /path/to/XiaohongshuSkills/scripts/cdp_publish.py --scope unknown
+```
+按分页读取，校验总量和 ID 去重，失败不进行上传；使用已有会话，不接收/上传平台 Cookie。Skill 可访问范围之外的历史笔记需另行补录，不等于账户全历史。也可从已经导出的多页 CSV 上报：
+```bash
+python report_analytics.py page1.csv page2.csv --observed-at '2026-12-24T18:00:00+08:00' --scope unknown --expected-count 20
+```
+上报地址默认 https://mi.eviehe.cn，可通过 `MI_ANALYTICS_URL` 覆盖。验证真实结果后再用本地定时器每日执行；暂不启用无人值守同步。代码不包含远端登录凭据或账号数据。
