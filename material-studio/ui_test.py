@@ -12,6 +12,8 @@ with tempfile.TemporaryDirectory() as d:
   with sync_playwright() as pw:
    browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox'])
    page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,permissions=['clipboard-read','clipboard-write'])
+   # Mock OS share sheet only; ensure the web app hands over real individual files.
+   page.add_init_script("""Object.defineProperty(navigator,'canShare',{configurable:true,value:({files}={})=>!!files?.length&&files.every(f=>f instanceof File&&f.size>0)});Object.defineProperty(navigator,'share',{configurable:true,value:async({files})=>{window.__miShared=files.map(f=>({name:f.name,type:f.type,size:f.size}));}});""")
    page.goto('http://127.0.0.1:18766/')
    page.locator('#password').fill('test-private-password');page.locator('#login button').click();page.locator('#uploadBatch').wait_for()
    # The material action row and card tools must remain horizontally scrollable at phone width.
@@ -45,12 +47,25 @@ with tempfile.TemporaryDirectory() as d:
    print('MOBILE TRASH PASS: detail move, batch move and confirmed permanent purge')
    expect(page.locator('#storageInfo')).to_contain_text('素材库已用',timeout=10000)
    page.locator('#postsTab').click();page.locator('#newPost').click();page.locator('dialog input.field').first.fill('测试成品帖子');page.locator('dialog textarea').fill('测试发布正文');page.locator('dialog input.field').nth(1).fill('小橘猫,封面');page.locator('dialog input[type=file]').set_input_files([{'name':'post-one.png','mimeType':'image/png','buffer':png},{'name':'post-two.png','mimeType':'image/png','buffer':png}]);page.get_by_role('button',name='保存帖子').click();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
-   with page.expect_download() as result:page.get_by_role('link',name='下载全部图片').click()
+   page.get_by_role('button',name='保存到相册',exact=True).click()
+   page.wait_for_function("window.__miShared?.length===2 || [...document.querySelectorAll('button')].some(b=>b.textContent==='图片已就绪，再点保存')")
+   if not page.evaluate('!!window.__miShared'):page.get_by_role('button',name='图片已就绪，再点保存').click()
+   shared=page.evaluate('window.__miShared')
+   assert [f['name'] for f in shared]==['01.png','02.png'] and all(f['type']=='image/png' and f['size']==len(png) for f in shared)
+   for label,value in [('标题','测试成品帖子'),('正文','测试发布正文'),('标签','#小橘猫 #封面')]:
+    page.get_by_role('button',name='复制'+label,exact=True).click()
+    expect(page.locator('#toast')).to_contain_text('已复制'+label)
+    assert page.evaluate('navigator.clipboard.readText()')==value
+   print('ALBUM SHARE PASS: individual files in post order, separated title/body/tags clipboard')
+   page.evaluate("Object.defineProperty(navigator,'share',{configurable:true,value:undefined})")
+   page.get_by_role('button',name='保存到相册',exact=True).click()
+   expect(page.locator('dialog').get_by_role('link',name='下载单张')).to_have_count(2)
+   expect(page.locator('dialog').get_by_role('link',name='打开原图 1')).to_be_visible()
+   with page.expect_download() as result:page.locator('dialog').get_by_role('link',name='下载 ZIP（备用）').click()
    import zipfile
    with zipfile.ZipFile(result.value.path()) as z:assert z.namelist()==['01.png','02.png','caption.txt']
-   page.get_by_role('button',name='复制文案').click();expect(page.locator('#toast')).to_contain_text('已复制整篇文案')
    page.reload();page.locator('.post-card').wait_for();assert page.locator('.post-card').count()==1
    page.get_by_role('button',name='查看详情').click();page.get_by_role('button',name='删除成品').click();page.locator('.post-card').wait_for(state='detached')
-   print('MOBILE UI PASS: batch screenshot, delete, storage, grouped post upload, ZIP download, copy caption and persistence')
+   print('MOBILE UI PASS: batch screenshot, delete, storage, grouped post upload, individual image share, fallback ZIP, separated clipboard and persistence')
    browser.close()
  finally:p.terminate();p.wait()
