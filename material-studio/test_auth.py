@@ -48,11 +48,17 @@ with tempfile.TemporaryDirectory() as t:
         assert req('/api/items/delete',{'ids':['screenshot-test']},c3,origin='https://evil.example')[0]==403
         assert req('/api/items/delete',{'ids':['screenshot-test']},c3)[0]==200
         assert req(image,cookie=c3)[0]==200
+        assert req('/api/items/trash')[0]==401
+        recycled=json.loads(req('/api/items/trash',cookie=c3)[1])['items'];assert len(recycled)==1 and recycled[0]['id']=='screenshot-test' and recycled[0]['cover'] is True
         assert req('/api/items',items,c3,method='PUT')[0]==409
-        assert req('/api/items/delete',{'ids':['screenshot-duplicate']},c3)[0]==200
-        assert req(image,cookie=c3)[0]==404
+        assert req('/api/items/restore',{'ids':['screenshot-test']},c3)[0]==200
+        restored=json.loads(req('/api/items',cookie=c3)[1]);assert any(i['id']=='screenshot-test' and i['cover'] and i['status']=='favorite' for i in restored)
+        assert req('/api/items/delete',{'ids':['screenshot-test','screenshot-duplicate']},c3)[0]==200
+        assert req(image,cookie=c3)[0]==200
+        assert req('/api/items/purge',{'ids':['screenshot-test']},c3)[0]==200 and req(image,cookie=c3)[0]==200
+        assert req('/api/items/purge',{'ids':['screenshot-duplicate']},c3)[0]==200 and req(image,cookie=c3)[0]==404
         assert json.loads(req('/api/catalog?cover=1',cookie=c3)[1])['count']==0
-        print('PASS: private storage metrics, permanent delete, shared-image preservation, orphan cleanup and stale-write rejection')
+        print('PASS: recycle bin, original metadata restore, shared-image preservation, permanent purge and stale-write rejection')
         # Browser-created post and image-group ZIP.
         raw=urllib.request.Request(base+'/api/images',data=png,headers={'Content-Type':'image/png','Origin':base,'X-Mi-Request':'1','Cookie':c3})
         with urllib.request.urlopen(raw) as rr: image=json.loads(rr.read())['image']
@@ -64,7 +70,8 @@ with tempfile.TemporaryDirectory() as t:
         remaining=json.loads(req('/api/items',cookie=c3)[1]);remaining.append({'id':'same-post-image','text':'共享图','image':image})
         assert req('/api/items',remaining,c3,method='PUT')[0]==200
         assert req('/api/items/delete',{'ids':['same-post-image']},c3)[0]==200 and req(image,cookie=c3)[0]==200
-        assert req('/api/posts/delete',{'id':post['id']},c3)[0]==200 and req(image,cookie=c3)[0]==404
+        assert req('/api/posts/delete',{'id':post['id']},c3)[0]==200 and req(image,cookie=c3)[0]==200
+        assert req('/api/items/purge',{'ids':['same-post-image']},c3)[0]==200 and req(image,cookie=c3)[0]==404
         # A single-use scoped agent ZIP ingest, authorized outside the app by the server owner.
         token=secrets.token_urlsafe(32)
         with sqlite3.connect(env['MI_DB']) as c:c.execute('INSERT INTO mi_ingest_tokens VALUES (?,?)',(hashlib.sha256(token.encode()).hexdigest(),int(time.time())+900))
