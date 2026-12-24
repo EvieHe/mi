@@ -90,7 +90,22 @@ with tempfile.TemporaryDirectory() as t:
         assert req('/api/posts/delete',{'id':record['id']},c3)[0]==200
         print('PASS: grouped posts, authenticated ZIP download, shared-image cleanup and one-time agent ingest')
 
+        # Review table: explicit decisions, final snapshot, auth and concurrent edits.
+        import uuid
+        draft={'id':str(uuid.uuid4()),'revision':0,'title':'审核测试','body':'正文','tags':'#咪','rows':[{'text':'保留此条','status':'pending','visual':'叉腰','source':'参考素材'},{'text':'舍弃此条','status':'discard'}]}
+        assert req('/api/reviews')[0]==401
+        assert req('/api/reviews',draft)[0]==401
+        assert req('/api/reviews',draft,c3,origin='https://evil.example')[0]==403
+        r=req('/api/reviews',draft,c3);assert r[0]==200
+        saved=json.loads(r[1])['item'];assert saved['revision']==1 and saved['status']=='draft'
+        assert req('/api/reviews',draft,c3)[0]==409
+        saved['submit']=True;assert req('/api/reviews',saved,c3)[0]==400
+        saved['rows'][0]['status']='adopt';saved['rows'][0]['text']='修改后保留'
+        r=req('/api/reviews',saved,c3);assert r[0]==200
+        final=json.loads(r[1])['item'];assert final['status']=='submitted' and final['revision']==2 and len(final['final']['rows'])==1 and final['final']['rows'][0]['text']=='修改后保留'
         p.terminate();p.wait();start();assert req('/api/items',cookie=c3)[0]==200
+        assert json.loads(req('/api/reviews',cookie=c3)[1])['items'][0]==final
+        print('PASS: authenticated review drafts, validation, revision conflicts, edited final snapshot, and restart persistence')
         assert login('oldshort')[0]==401;assert login('newverystrongpassword')[0]==200
         assert req('/api/auth/logout',{},c3)[0]==200;assert req('/api/items',cookie=c3)[0]==401
         print('PASS: migration, password change, cookie attributes, session revocation, persistent login and data save, origin rejection and logout')

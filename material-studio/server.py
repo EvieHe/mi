@@ -34,6 +34,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS mi_trash (id TEXT PRIMARY KEY, payload TEXT NOT NULL, trashed_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_ingest_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_sessions (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL, remembered INTEGER NOT NULL)')
@@ -148,6 +149,9 @@ class Handler(BaseHTTPRequestHandler):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
         if not self.require():return
+        if path=='/api/reviews':
+            with db() as c: rows=[json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_reviews ORDER BY updated DESC,rowid DESC LIMIT 500')]
+            return self.reply(200,{'items':rows})
         if path=='/api/posts':
             with db() as c: posts=[json.loads(row[0]) for row in c.execute('SELECT payload FROM mi_posts ORDER BY created DESC,rowid DESC LIMIT 5000')]
             return self.reply(200,{'items':posts})
@@ -274,10 +278,42 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError as e:return self.error(507,str(e))
                 except ValueError as e:return self.error(400,str(e))
             return self.reply(200,{'image':image})
-        try:data=self.payload(65536 if path in ('/api/items/delete','/api/items/restore','/api/items/purge','/api/posts') else 8192)
+        try:data=self.payload(65536 if path in ('/api/items/delete','/api/items/restore','/api/items/purge','/api/posts','/api/reviews') else 8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
+            if path=='/api/reviews':
+                if not self.require():return
+                try:
+                    key=data.get('id')
+                    if not isinstance(key,str) or not re.fullmatch(r'[a-f0-9-]{36}',key):raise ValueError('稿件编号无效')
+                    revision=data.get('revision',0)
+                    if type(revision) is not int or revision<0:raise ValueError('版本无效')
+                    submit=data.get('submit') is True
+                    title=data.get('title',''); body=data.get('body',''); tags=data.get('tags',''); rows=data.get('rows')
+                    if any(not isinstance(v,str) or len(v)>limit for v,limit in [(title,300),(body,10000),(tags,2000)]):raise ValueError('稿件文字过长或格式错误')
+                    if not title.strip():raise ValueError('请填写标题')
+                    if not isinstance(rows,list) or not 1<=len(rows)<=60:raise ValueError('请保留1—60条候选文案')
+                    clean=[]
+                    for row in rows:
+                        if not isinstance(row,dict):raise ValueError('文案格式错误')
+                        text=row.get('text',''); visual=row.get('visual',''); source=row.get('source',''); status=row.get('status','pending')
+                        if any(not isinstance(v,str) or len(v)>limit for v,limit in [(text,2000),(visual,2000),(source,2000)]):raise ValueError('单条文字过长或格式错误')
+                        if status not in ('pending','adopt','discard'):raise ValueError('审核状态错误')
+                        clean.append({'text':text,'visual':visual,'source':source,'status':status})
+                    if submit and (any(r['status']=='pending' for r in clean) or not any(r['status']=='adopt' for r in clean) or any(not r['text'].strip() for r in clean if r['status']=='adopt')):raise ValueError('请处理每条候选，并确保至少采用一条非空文案')
+                    with db() as c:
+                        c.execute('BEGIN IMMEDIATE')
+                        current=c.execute('SELECT payload FROM mi_reviews WHERE id=?',(key,)).fetchone()
+                        old=json.loads(current[0]) if current else {}
+                        if old.get('revision',0)!=revision:return self.error(409,'稿件已在其他设备修改，请刷新后再编辑')
+                        if not current and c.execute('SELECT count(*) FROM mi_reviews').fetchone()[0]>=500:raise ValueError('稿件数量已达上限')
+                        item={'id':key,'revision':revision+1,'title':title,'body':body,'tags':tags,'rows':clean,'status':'submitted' if submit else 'draft','updated':int(time.time())}
+                        if submit:item['final']={'title':title,'body':body,'tags':tags,'rows':[r for r in clean if r['status']=='adopt']}
+                        elif old.get('final'):item['final']=old['final']
+                        c.execute('INSERT INTO mi_reviews VALUES (?,?,?) ON CONFLICT(id) DO UPDATE SET payload=excluded.payload,updated=excluded.updated',(key,json.dumps(item,ensure_ascii=False),item['updated']))
+                    return self.reply(200,{'item':item})
+                except (ValueError,TypeError) as e:return self.error(400,str(e))
             if path=='/api/posts':
                 if not self.require():return
                 try:
