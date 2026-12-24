@@ -294,6 +294,21 @@ class Handler(BaseHTTPRequestHandler):
                     if not row:return self.error(404,'帖子不存在')
                     post=json.loads(row[0]);c.execute('DELETE FROM mi_posts WHERE id=?',(post_id,));gc_images(c,post['images'])
                 return self.reply(200,{'ok':True})
+            if path=='/api/items/mark':
+                if not self.require():return
+                item_id=data.get('id')
+                if not isinstance(item_id,str) or not item_id or len(item_id)>128 or not set(data)<= {'id','status','cover'} or not ({'status','cover'} & set(data)):return self.error(400,'请选择素材及标记')
+                if 'status' in data and data['status'] not in ('pending','favorite','queue','done','skip'):return self.error(400,'状态不正确')
+                if 'cover' in data and not isinstance(data['cover'],bool):return self.error(400,'封面标记不正确')
+                with db() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+                    item=next((i for i in items if i['id']==item_id),None)
+                    if item is None:return self.error(404,'素材不存在，请刷新')
+                    for key in ('status','cover'):
+                        if key in data:item[key]=data[key]
+                    c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(items,ensure_ascii=False),))
+                return self.reply(200,{'ok':True})
             if path in ('/api/items/delete','/api/items/restore','/api/items/purge'):
                 if not self.require():return
                 ids=data.get('ids')
@@ -317,7 +332,9 @@ class Handler(BaseHTTPRequestHandler):
                             c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(items,ensure_ascii=False),))
                         c.executemany('DELETE FROM mi_trash WHERE id=?',[(i['id'],) for i in changed])
                         if path=='/api/items/purge':gc_images(c,[i.get('image') for i in changed],items)
-                    trash=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
+                    compact=path=='/api/items/delete' and data.get('compact') is True
+                    if not compact:trash=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
+                if compact:return self.reply(200,{'ok':True,'changed':len(changed)})
                 return self.reply(200,{'ok':True,'changed':len(changed),'items':items,'trash':trash})
             if path=='/api/auth/login':
                 username=data.get('username');p=data.get('password');remember=data.get('remember') is True
