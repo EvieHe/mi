@@ -134,6 +134,18 @@ with tempfile.TemporaryDirectory() as d:
    fast.locator('#loadMoreMaterials').click();expect(fast.locator('.card')).to_have_count(48)
    fast.locator('#category').select_option('性能验证');expect(fast.locator('.card')).to_have_count(24)
    fast.locator('#selectMode').click();fast.locator('#selectAll').click();expect(fast.locator('#selectedCount')).to_contain_text('51')
+   # Reference upload compresses a large screenshot; finished-post path stays untouched.
+   fast.locator('#selectMode').click()
+   big=fast.evaluate("""async()=>{const canvas=document.createElement('canvas');canvas.width=2400;canvas.height=1800;const ctx=canvas.getContext('2d');for(let y=0;y<1800;y+=8){for(let x=0;x<2400;x+=8){ctx.fillStyle='rgb('+((x*y)%256)+','+((x+y*7)%256)+','+((y+x*3)%256)+')';ctx.fillRect(x,y,8,8)}}return canvas.toDataURL('image/png').split(',')[1]}""")
+   fast.locator('#uploadBatch').click()
+   fast.locator('dialog input[type=file]').set_input_files({'name':'big-reference.png','mimeType':'image/png','buffer':base64.b64decode(big)})
+   fast.locator('dialog input[list=categoryChoices]').fill('压缩验证')
+   fast.get_by_role('button',name='上传并归类').click();fast.locator('dialog').wait_for(state='hidden')
+   img=fast.locator('.card img').first
+   expect(img).to_be_visible()
+   result=img.evaluate("""async e=>{await e.decode();const r=await fetch(e.src);return {width:e.naturalWidth,height:e.naturalHeight,size:(await r.blob()).size}}""")
+   assert max(result['width'],result['height'])<=1200 and result['size']<=240*1024
+   print('REFERENCE COMPRESSION PASS:',result)
    fast.close()
    print('PERFORMANCE UI PASS: no catalog requests on drafts, compact catalog, 24-card pages and full-filter select')
    browser.close()
