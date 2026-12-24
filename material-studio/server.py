@@ -31,6 +31,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
         c.execute('INSERT OR IGNORE INTO storage VALUES (1, ?)',((ROOT/'seed.json').read_text(encoding='utf8'),))
         c.execute('CREATE TABLE IF NOT EXISTS mi_auth (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL, must_change INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_trash (id TEXT PRIMARY KEY, payload TEXT NOT NULL, trashed_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
@@ -55,6 +56,9 @@ def write_image(c,mime,data):
 def used_images(c,items=None):
     if items is None:items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
     used={i.get('image') for i in items if isinstance(i.get('image'),str)}
+    for (payload,) in c.execute('SELECT payload FROM mi_trash'):
+        image=json.loads(payload).get('image')
+        if isinstance(image,str):used.add(image)
     for (payload,) in c.execute('SELECT payload FROM mi_posts'):
         used.update(json.loads(payload).get('images',[]))
     return used
@@ -165,6 +169,9 @@ class Handler(BaseHTTPRequestHandler):
                     size=tmp.tell();tmp.seek(0)
                     self.send_response(200);self.send_header('Content-Type','application/zip');self.send_header('Content-Length',str(size));self.send_header('Cache-Control','no-store');self.send_header('X-Content-Type-Options','nosniff');self.send_header('Content-Disposition','attachment; filename="mi-post-'+post_id+'.zip"');self.end_headers();shutil.copyfileobj(tmp,self.wfile,65536)
             return
+        if path=='/api/items/trash':
+            with db() as c:rows=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
+            return self.reply(200,{'items':rows})
         if path=='/api/storage':
             disk=shutil.disk_usage(DB.parent)
             with db() as c:
@@ -267,7 +274,7 @@ class Handler(BaseHTTPRequestHandler):
                 except OSError as e:return self.error(507,str(e))
                 except ValueError as e:return self.error(400,str(e))
             return self.reply(200,{'image':image})
-        try:data=self.payload(65536 if path in ('/api/items/delete','/api/posts') else 8192)
+        try:data=self.payload(65536 if path in ('/api/items/delete','/api/items/restore','/api/items/purge','/api/posts') else 8192)
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
@@ -287,19 +294,31 @@ class Handler(BaseHTTPRequestHandler):
                     if not row:return self.error(404,'帖子不存在')
                     post=json.loads(row[0]);c.execute('DELETE FROM mi_posts WHERE id=?',(post_id,));gc_images(c,post['images'])
                 return self.reply(200,{'ok':True})
-            if path=='/api/items/delete':
+            if path in ('/api/items/delete','/api/items/restore','/api/items/purge'):
                 if not self.require():return
                 ids=data.get('ids')
-                if not isinstance(ids,list) or not ids or len(ids)>500 or any(not isinstance(i,str) or not i or len(i)>128 for i in ids):return self.error(400,'请选择要删除的素材')
+                if not isinstance(ids,list) or not ids or len(ids)>500 or any(not isinstance(i,str) or not i or len(i)>128 for i in ids):return self.error(400,'请选择素材')
                 wanted=set(ids)
                 with db() as c:
                     c.execute('BEGIN IMMEDIATE')
                     items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
-                    removed=[i for i in items if i['id'] in wanted];remaining=[i for i in items if i['id'] not in wanted]
-                    c.executemany('INSERT OR IGNORE INTO mi_deleted VALUES (?,?)',[(i['id'],int(time.time())) for i in removed])
-                    c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(remaining,ensure_ascii=False),))
-                    gc_images(c,[i.get('image') for i in removed],remaining)
-                return self.reply(200,{'ok':True,'deleted':len(removed),'items':remaining})
+                    if path=='/api/items/delete':
+                        changed=[i for i in items if i['id'] in wanted];items=[i for i in items if i['id'] not in wanted]
+                        now=int(time.time())
+                        c.executemany('INSERT OR REPLACE INTO mi_trash VALUES (?,?,?)',[(i['id'],json.dumps(i,ensure_ascii=False),now) for i in changed])
+                        c.executemany('INSERT OR IGNORE INTO mi_deleted VALUES (?,?)',[(i['id'],now) for i in changed])
+                        c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(items,ensure_ascii=False),))
+                    else:
+                        changed=[json.loads(payload) for item_id,payload in c.execute('SELECT id,payload FROM mi_trash') if item_id in wanted]
+                        if path=='/api/items/restore':
+                            if len(items)+len(changed)>5000:return self.error(409,'素材库达到5000条上限，暂时无法恢复')
+                            existing={i['id'] for i in items};items=[i for i in changed if i['id'] not in existing]+items
+                            c.executemany('DELETE FROM mi_deleted WHERE id=?',[(i['id'],) for i in changed])
+                            c.execute('UPDATE storage SET payload=? WHERE id=1',(json.dumps(items,ensure_ascii=False),))
+                        c.executemany('DELETE FROM mi_trash WHERE id=?',[(i['id'],) for i in changed])
+                        if path=='/api/items/purge':gc_images(c,[i.get('image') for i in changed],items)
+                    trash=[dict(json.loads(payload),trashedAt=at) for payload,at in c.execute('SELECT payload,trashed_at FROM mi_trash ORDER BY trashed_at DESC,rowid DESC')]
+                return self.reply(200,{'ok':True,'changed':len(changed),'items':items,'trash':trash})
             if path=='/api/auth/login':
                 username=data.get('username');p=data.get('password');remember=data.get('remember') is True
                 if not isinstance(username,str) or len(username)>128 or not password_ok(p):return self.error(400,'请输入用户名和密码')
