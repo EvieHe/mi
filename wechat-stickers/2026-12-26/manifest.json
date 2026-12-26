@@ -1,0 +1,58 @@
+[
+  {
+    "file": "packs/01-聊死天.zip",
+    "name": "咪把天聊死了",
+    "stickers": 10,
+    "support_assets": 5,
+    "sha256": "6a77f99040d5f57a3aa8e0d50539c0dbb0ff1bf7a37800baf869857344cd76ec",
+    "bytes": 2292393
+  },
+  {
+    "file": "packs/02-正常冰.zip",
+    "name": "咪要正常冰",
+    "stickers": 8,
+    "support_assets": 5,
+    "sha256": "45e697090edce100a2e7cddcc6fe902df6ab88aee8d512e131d49c2a2816d7c6",
+    "bytes": 1990738
+  },
+  {
+    "file": "packs/03-缺德朋友.zip",
+    "name": "咪的损友日常",
+    "stickers": 9,
+    "support_assets": 5,
+    "sha256": "0a6670b980d8e3b8bb17683c4ea74f670197ba6c96395faed2b3b4442547a02c",
+    "bytes": 3158775
+  },
+  {
+    "file": "packs/04-高敏感.zip",
+    "name": "咪的高敏日常",
+    "stickers": 9,
+    "support_assets": 5,
+    "sha256": "d42dc718c607ba843a57298472fea5eb9677c1da70dd061e3d7007c512b1d5b0",
+    "bytes": 2466332
+  },
+  {
+    "file": "packs/05-同事血压.zip",
+    "name": "咪在职场添堵",
+    "stickers": 10,
+    "support_assets": 5,
+    "sha256": "af10d8a65e703049a34e5a0c4873688b3c12842338c9ab6491860f5783793752",
+    "bytes": 2579836
+  },
+  {
+    "file": "packs/06-关注列表.zip",
+    "name": "咪来应聘了",
+    "stickers": 10,
+    "support_assets": 5,
+    "sha256": "7b7611cc56b7cbae99ec098af25bb36a1050054af937b813d19221efa3f34ffa",
+    "bytes": 2622155
+  },
+  {
+    "file": "packs/07-吃饭极端.zip",
+    "name": "咪的干饭日常",
+    "stickers": 10,
+    "support_assets": 5,
+    "sha256": "11d7e3ac9868830b815e863ccdfbd0922a289b9e9f02d796fbd8e91599645bd1",
+    "bytes": 2527063
+  }
+]
