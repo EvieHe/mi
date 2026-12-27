@@ -218,6 +218,32 @@ with tempfile.TemporaryDirectory() as d:
    result=img.evaluate("""async e=>{await e.decode();const r=await fetch(e.src);return {width:e.naturalWidth,height:e.naturalHeight,size:(await r.blob()).size}}""")
    assert max(result['width'],result['height'])<=1200 and result['size']<=240*1024
    print('REFERENCE COMPRESSION PASS:',result)
+   # Exercise the actual list on mobile, including transient thumbnail failures.
+   from io import BytesIO
+   from PIL import Image
+   def sample(n):
+    buf=BytesIO()
+    Image.new('RGB',(64,64),(n,40,50)).save(buf,'PNG')
+    return dict(id=f'scroll-{n}',text=f'滚动校验{n}',category='滚动校验',status='pending',created=n,image='data:image/png;base64,'+base64.b64encode(buf.getvalue()).decode())
+   samples=[sample(n) for n in range(62)]
+   assert fast.evaluate("async rows=>(await fetch('/api/items',{method:'PUT',headers:{'Content-Type':'application/json','X-Mi-Request':'1'},body:JSON.stringify(rows)})).status",original+samples)==200
+   failed=set()
+   def flaky(route):
+    url=route.request.url
+    if url not in failed and len(failed)<4:
+     failed.add(url);route.fulfill(status=503,body='temporarily unavailable')
+    else:route.continue_()
+   fast.route('**/api/legacy-image/**/scroll-*',flaky)
+   fast.reload()
+   fast.locator('#q').fill('滚动校验')
+   expect(fast.locator('#grid article')).to_have_count(24)
+   for _ in range(2):fast.locator('#loadMoreMaterials').click()
+   expect(fast.locator('#grid article')).to_have_count(62)
+   fast.evaluate("""async()=>{const cards=[...document.querySelectorAll('#grid article')];for(const list of [cards,[...cards].reverse(),cards])for(let i=0;i<list.length;i+=3){list[i].scrollIntoView();await new Promise(requestAnimationFrame)}}""")
+   fast.evaluate("""async()=>{const cards=[...document.querySelectorAll('#grid article')];for(let i=0;i<cards.length;i+=3){cards[i].scrollIntoView();await new Promise(r=>setTimeout(r,80))}}""")
+   fast.wait_for_function("()=>[...document.querySelectorAll('#grid article img')].filter(i=>i.complete&&i.naturalWidth).length===62",timeout=20000)
+   assert len(failed)==4
+   print('RAPID SCROLL PASS: 62 decoded previews with 4 initial failures')
    fast.close()
    print('PERFORMANCE UI PASS: no catalog requests on drafts, compact catalog, 24-card pages and full-filter select')
    browser.close()

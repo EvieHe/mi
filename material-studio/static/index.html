@@ -57,10 +57,68 @@ function render(){
  $('#summary').replaceChildren(...counts.map(([l,n])=>{let d=el('div',undefined,'metric');d.append(el('span',l),el('strong',n));return d}));
  let q=$('#q').value.trim().toLowerCase();let rows=(view==='trash'?trash:data).filter(x=>(view==='all'||view==='trash'||(view==='cover'?x.cover:view==='inbox'?!['adopted','done'].includes(x.status):x.status===view))&&(!cat||x.category===cat)&&(!low||(x.followers<=5000&&ratio(x)>1))&&(!q||[x.text,x.author,x.title,x.category,...x.tags].join(' ').toLowerCase().includes(q)));
  let order=$('#sort').value;rows.sort((a,b)=>order==='ratio'?ratio(b)-ratio(a):order==='likes'?(b.likes||0)-(a.likes||0):order==='saves'?(b.saves||0)-(a.saves||0):(b.created||0)-(a.created||0));
- visible=rows;let filterKey=JSON.stringify([view,cat,low,q,order]);if(filterKey!==lastFilterKey){displayLimit=24;lastFilterKey=filterKey}let shown=rows.slice(0,displayLimit);$('#moreMaterials').hidden=rows.length<=shown.length;$('#loadMoreMaterials').textContent='加载更多（已显示 '+shown.length+' / '+rows.length+'）';const grid=$('#grid'),wanted=new Set(shown.map(x=>x.id));for(const [id,entry] of renderedCards)if(!wanted.has(id)){entry.node.remove();renderedCards.delete(id)}grid.querySelector('.empty')?.remove();let cursor=grid.firstElementChild;for(const x of shown){let sig=JSON.stringify([view==='trash',selecting,selected.has(x.id),quickPending.has(x.id),x.status,x.cover,x.category,x.notes,x.tags]);let entry=renderedCards.get(x.id);if(!entry||entry.row!==x||entry.sig!==sig){let node=card(x);if(entry){if(cursor===entry.node)cursor=node;entry.node.replaceWith(node)}entry={row:x,sig,node};renderedCards.set(x.id,entry)}if(entry.node!==cursor)grid.insertBefore(entry.node,cursor);cursor=entry.node.nextElementSibling}updateBulk();if(!rows.length)grid.append(el('div',view==='trash'?'回收站是空的':'当前筛选没有素材','empty'));
+ visible=rows;let filterKey=JSON.stringify([view,cat,low,q,order]);if(filterKey!==lastFilterKey){displayLimit=24;lastFilterKey=filterKey}let shown=rows.slice(0,displayLimit);$('#moreMaterials').hidden=rows.length<=shown.length;$('#loadMoreMaterials').textContent='加载更多（已显示 '+shown.length+' / '+rows.length+'）';const grid=$('#grid'),wanted=new Set(shown.map(x=>x.id));for(const [id,entry] of renderedCards)if(!wanted.has(id)){releasePreview(entry.node);entry.node.remove();renderedCards.delete(id)}grid.querySelector('.empty')?.remove();let cursor=grid.firstElementChild;for(const x of shown){let sig=JSON.stringify([view==='trash',selecting,selected.has(x.id),quickPending.has(x.id),x.status,x.cover,x.category,x.notes,x.tags]);let entry=renderedCards.get(x.id);if(!entry||entry.row!==x||entry.sig!==sig){let node=card(x);if(entry){if(cursor===entry.node)cursor=node;releasePreview(entry.node);entry.node.replaceWith(node)}entry={row:x,sig,node};renderedCards.set(x.id,entry)}if(entry.node!==cursor)grid.insertBefore(entry.node,cursor);cursor=entry.node.nextElementSibling}updateBulk();if(!rows.length)grid.append(el('div',view==='trash'?'回收站是空的':'当前筛选没有素材','empty'));
  $('#queueCount').textContent=data.filter(x=>x.status==='queue').length+' 条';
 }
-function card(x){let isTrashed=view==='trash';let root=el('article',undefined,'card'+(isTrashed?' trash-card':'')+(quickPending.has(x.id)?' syncing':'')),im=el('div',undefined,'image');if(imgURL(x.image)){let i=el('img');i.src=thumbnailURL(imgURL(x.image));i.alt=x.text;i.loading='lazy';i.decoding='async';i.onerror=()=>{i.remove();im.prepend(el('div','参考图无法加载','missing'))};im.append(i)}else im.append(el('div','待补原图','missing'));im.append(el('span',x.page?'原帖 P'+x.page:'参考图','num'),el('span',isTrashed?'回收站':states[x.status], 'status '+(x.status==='queue'?'q':x.status==='favorite'?'f':x.status==='adopted'?'adopted-status':'')));if(selecting){root.classList.toggle('selected-card',selected.has(x.id));let pick=el('span',selected.has(x.id)?'✓':'□','pick-mark');im.append(pick);im.onclick=()=>{selected.has(x.id)?selected.delete(x.id):selected.add(x.id);render()}}else im.onclick=()=>isTrashed?trashDetail(x):detail(x);root.append(im);let b=el('div',undefined,'body');b.append(el('div',x.text,'original'));let tags=el('div',undefined,'tags');tags.append(el('span',x.category,'chip'));if(x.cover)tags.append(el('span','★ 可做封面','chip cover-tag'));if(x.followers<=5000&&ratio(x)>1)tags.append(el('span','低粉高赞','chip low'));x.tags.slice(0,2).forEach(t=>tags.append(el('span',t,'chip')));b.append(tags);
+// Keep rapid pagination from flooding the same origin. Prioritize cards near the viewport.
+const previewQueue=new Set(),previewJobs=new WeakMap();
+let activePreviews=0;
+const nearPreview=new IntersectionObserver(entries=>{
+ for(const {target,isIntersecting} of entries){
+  const job=previewJobs.get(target);
+  if(!job)continue;
+  job.near=isIntersecting;
+  if(job.ready&&isIntersecting)previewQueue.add(job);
+  else previewQueue.delete(job);
+ }
+ pumpPreviews();
+},{rootMargin:'900px 0px'});
+function releasePreview(node){
+ const img=node.querySelector('.image img'),job=previewJobs.get(img);
+ if(!job)return;
+ nearPreview.unobserve(img);previewJobs.delete(img);previewQueue.delete(job);
+ clearTimeout(job.delay);
+}
+function pumpPreviews(){
+ while(activePreviews<4&&previewQueue.size){
+  const job=previewQueue.values().next().value;
+  previewQueue.delete(job);
+  const {img,url}=job;
+  if(!img.isConnected||!job.ready||!job.near)continue;
+  activePreviews++;job.ready=false;
+  let finished=false;
+  const finish=ok=>{
+   if(finished)return;
+   finished=true;clearTimeout(timer);img.onload=img.onerror=null;activePreviews--;
+   if(ok||!img.isConnected){
+    nearPreview.unobserve(img);previewJobs.delete(img);
+   }else if(job.failures++<3){
+    job.delay=setTimeout(()=>{
+     if(!img.isConnected)return;
+     job.ready=true;if(job.near)previewQueue.add(job);pumpPreviews();
+    },[500,1500,3500][job.failures-1]+Math.random()*300);
+   }else{
+    img.style.display='none';
+    const retry=el('button','图片加载失败，点击重试','missing');
+    retry.type='button';
+    retry.onclick=e=>{
+     e.stopPropagation();retry.remove();img.style.display='';
+     job.failures=0;job.ready=true;job.near=true;previewQueue.add(job);pumpPreviews();
+    };
+    retry.style.cssText='position:absolute;inset:25% 8%;z-index:2;cursor:pointer';img.after(retry);
+   }
+   pumpPreviews();
+  };
+  const timer=setTimeout(()=>{img.removeAttribute('src');finish(false)},15000);
+  img.onload=()=>finish(true);img.onerror=()=>finish(false);
+  img.src=url;
+ }
+}
+function watchPreview(img,url){
+ const job={img,url,near:false,ready:true,failures:0};
+ previewJobs.set(img,job);nearPreview.observe(img);
+}
+function card(x){let isTrashed=view==='trash';let root=el('article',undefined,'card'+(isTrashed?' trash-card':'')+(quickPending.has(x.id)?' syncing':'')),im=el('div',undefined,'image');if(imgURL(x.image)){let i=el('img');i.alt=x.text;i.decoding='async';im.append(i);watchPreview(i,thumbnailURL(imgURL(x.image)))}else im.append(el('div','待补原图','missing'));im.append(el('span',x.page?'原帖 P'+x.page:'参考图','num'),el('span',isTrashed?'回收站':states[x.status], 'status '+(x.status==='queue'?'q':x.status==='favorite'?'f':x.status==='adopted'?'adopted-status':'')));if(selecting){root.classList.toggle('selected-card',selected.has(x.id));let pick=el('span',selected.has(x.id)?'✓':'□','pick-mark');im.append(pick);im.onclick=()=>{selected.has(x.id)?selected.delete(x.id):selected.add(x.id);render()}}else im.onclick=()=>isTrashed?trashDetail(x):detail(x);root.append(im);let b=el('div',undefined,'body');b.append(el('div',x.text,'original'));let tags=el('div',undefined,'tags');tags.append(el('span',x.category,'chip'));if(x.cover)tags.append(el('span','★ 可做封面','chip cover-tag'));if(x.followers<=5000&&ratio(x)>1)tags.append(el('span','低粉高赞','chip low'));x.tags.slice(0,2).forEach(t=>tags.append(el('span',t,'chip')));b.append(tags);
  let src=el('a',x.source==='upload'?'手机截图':(x.author||'')+' · '+(x.title||''),'src');if(safeURL(x.url)){src.href=safeURL(x.url);src.target='_blank';src.rel='noreferrer noopener'}b.append(src);
  let c=el('div',undefined,'counts');c.append(el('span','♡ '+fmt(x.likes)+(x.likesPlus?'+':'')),el('span','☆ '+fmt(x.saves)),el('span','粉 '+fmt(x.followers)),el('span',ratio(x)?ratio(x).toFixed(1)+'×':'—','ratio'));if(x.source!=='upload')b.append(c);let a=el('div',undefined,'tools');
  if(isTrashed){let restore=el('button','恢复');restore.onclick=()=>trashAction('restore',[x.id]);let purge=el('button','彻底删除','danger');purge.onclick=()=>trashAction('purge',[x.id]);a.append(restore,purge);b.append(a);root.append(b);return root}

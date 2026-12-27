@@ -36,6 +36,12 @@ def init():
     with db() as c:
         c.execute('CREATE TABLE IF NOT EXISTS storage (id INTEGER PRIMARY KEY CHECK(id=1), payload TEXT NOT NULL)')
         c.execute('INSERT OR IGNORE INTO storage VALUES (1, ?)',((ROOT/'seed.json').read_text(encoding='utf8'),))
+        # Only catalog edits invalidate the in-memory index, not sessions or thumbnail writes.
+        c.execute('CREATE TABLE IF NOT EXISTS mi_catalog_version (id INTEGER PRIMARY KEY, revision INTEGER NOT NULL)')
+        c.execute('INSERT OR IGNORE INTO mi_catalog_version VALUES(1,0)')
+        for operation in ('INSERT','UPDATE','DELETE'):
+            c.execute(f'''CREATE TRIGGER IF NOT EXISTS mi_index_{operation} AFTER {operation} ON storage
+                          BEGIN UPDATE mi_catalog_version SET revision=revision+1 WHERE id=1; END''')
         c.execute('CREATE TABLE IF NOT EXISTS mi_auth (id INTEGER PRIMARY KEY CHECK(id=1), salt BLOB NOT NULL, verifier BLOB NOT NULL, must_change INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_trash (id TEXT PRIMARY KEY, payload TEXT NOT NULL, trashed_at INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_deleted (id TEXT PRIMARY KEY, deleted_at INTEGER NOT NULL)')
@@ -53,6 +59,23 @@ def init():
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
         analytics.init(c)
         sync_adopted_materials(c)
+
+INDEX_LOCK=threading.Lock()
+_inline_version=None
+_inline_images={}
+
+def inline_image(item_id):
+    global _inline_images,_inline_version
+    with INDEX_LOCK,db() as c:
+        c.execute('BEGIN')
+        version=(DB,c.execute('SELECT revision FROM mi_catalog_version WHERE id=1').fetchone()[0])
+        if version!=_inline_version:
+            rows=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
+            _inline_images={i['id']:i.get('image','') for i in rows}
+            _inline_version=version
+        if item_id in _inline_images:return _inline_images[item_id]
+        row=c.execute('SELECT payload FROM mi_trash WHERE id=?',(item_id,)).fetchone()
+        return json.loads(row[0]).get('image','') if row else ''
 
 def legacy_ref(item):
     image=item.get('image')
@@ -94,6 +117,10 @@ def gc_images(c,images,items=None):
 def thumbnail(data,key=None):
     # Deterministic, bounded lazy derivative. Never modify the original.
     key=key or hashlib.sha256(data).hexdigest()
+    # Cached requests never queue behind a large thumbnail conversion.
+    with db() as c:
+        hit=c.execute('SELECT image FROM mi_thumbnails WHERE id=?',(key,)).fetchone()
+    if hit:return hit[0]
     with THUMB_LOCK:
         with db() as c:
             hit=c.execute('SELECT image FROM mi_thumbnails WHERE id=?',(key,)).fetchone()
@@ -538,13 +565,7 @@ class Handler(BaseHTTPRequestHandler):
             parts=path[len('/api/legacy-image/'):].split('/',1)
             if len(parts)!=2 or not re.fullmatch('[a-f0-9]{64}',parts[0]):return self.error(404,'not found')
             key,item_id=parts
-            with db() as c:
-                items=json.loads(c.execute('SELECT payload FROM storage WHERE id=1').fetchone()[0])
-                item=next((i for i in items if i['id']==item_id),None)
-                if item is None:
-                    row=c.execute('SELECT payload FROM mi_trash WHERE id=?',(item_id,)).fetchone()
-                    item=json.loads(row[0]) if row else None
-            image=item.get('image','') if item else ''
+            image=inline_image(item_id)
             if not isinstance(image,str) or not image.startswith('data:image/') or hashlib.sha256(image.encode()).hexdigest()!=key:return self.error(404,'not found')
             try:
                 head,raw=image.split(',',1);mime=head[5:].split(';',1)[0]
@@ -554,7 +575,11 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith('/api/images/'):
             key=path.rsplit('/',1)[-1]
             if not re.fullmatch('[a-f0-9]{64}',key):return self.error(404,'not found')
-            with db() as c: row=c.execute('SELECT mime,image FROM mi_images WHERE id=?',(key,)).fetchone()
+            with db() as c:
+                if parse_qs(urlsplit(self.path).query).get('thumb')==['1']:
+                    hit=c.execute('SELECT t.image FROM mi_thumbnails t JOIN mi_images i ON i.id=t.id WHERE t.id=?',(key,)).fetchone()
+                    if hit:return self.send(200,hit[0],'image/webp')
+                row=c.execute('SELECT mime,image FROM mi_images WHERE id=?',(key,)).fetchone()
             if not row:return self.error(404,'not found')
             return self.image_reply(row[0],row[1],key)
         if path=='/api/items':
