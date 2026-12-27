@@ -15,13 +15,25 @@ def unit():
     assert a['items'][0]['metrics']['comments']==0 and a['followers']['value']==120
     analytics.ingest(c,dict(items=[dict(note_id='note1',title='咪的标题',metrics=dict(likes=10))],scope='lifetime',source='skill',observed_at=t+1))
     assert len(analytics.history(c,'note1','lifetime'))==2
+    # Incomplete newer source preserves previous official fields and same-snapshot rates.
+    a=analytics.overview(c,'lifetime')['items'][0]
+    assert a['metrics']['impressions']==1000 and a['metrics']['likes']==10
+    assert a['rates']['likes']==.01 and a['rate_provenance']['likes']['observed_at']==t
+    assert a['provenance']['impressions']['observed_at']==t
+    analytics.ingest(c,dict(items=[dict(note_id='life',title='生命周期',published_at=t-86400,metrics=dict(views=100,shares=6))],scope='lifetime',source='official',observed_at=t))
+    life=next(x for x in analytics.overview(c,'lifetime')['items'] if x['note_id']=='life')
+    assert life['lifecycle']['24']['rates']['shares']==.06 and '6' not in life['lifecycle']
+    assert analytics.parse_csv('笔记ID,标题,曝光数,观看数,涨粉数\nA,标题,100,10,1\n')[0]['metrics']=={'impressions':'100','views':'10','follows':'1'}
+    analytics.add_experiment(c,dict(note_id='note1',changed_at=t+2,change_summary='标题更新'))
+    e=analytics.experiments(c,'note1')[0]
+    assert e['before']['metrics']['likes']==10 and not e['checkpoints']
     assert analytics.overview(c,'unknown')['items']==[]
     try:analytics.ingest(c,dict(items=[dict(note_id='bad',metrics=dict(likes=-2))],observed_at=t))
     except ValueError:pass
     else:raise AssertionError('negative count accepted')
     c.execute('insert into mi_posts values(?,?)',('p1',json.dumps({'images':['/api/images/abc'],'tags':['打工']})))
     analytics.bind(c,dict(note_id='note1',post_id='p1',category='打工'))
-    assert analytics.overview(c,'lifetime')['items'][0]['category']=='打工'
+    assert next(x for x in analytics.overview(c,'lifetime')['items'] if x['note_id']=='note1')['category']=='打工'
 def http():
     root=Path(__file__).parent
     with tempfile.TemporaryDirectory() as t:
@@ -53,6 +65,9 @@ def http():
             assert len(req('/api/analytics/history?scope=lifetime&note_id=abc',cookie=cookie)[1]['items'])==1
             assert req('/api/analytics/overview?scope=lifetime',cookie=cookie)[1]['items'][0]['title']=='小猫'
             assert req('/api/agent/analytics/bind',{},token=token)[0]==404
+            assert req('/api/agent/analytics/experiments',{},token=token)[0]==404
+            assert req('/api/analytics/experiments',{'note_id':'abc','changed_at':t,'change_summary':'标题更新'},cookie=cookie)[0]==200
+            assert len(req('/api/analytics/experiments?note_id=abc',cookie=cookie)[1]['items'])==1
             assert req('/api/agent/reviews',token=token)[0]==401
             bad=dict(data,items=[dict(note_id='new',metrics={'likes':1}),dict(note_id='bad',metrics={'likes':-2})]);assert req('/api/agent/analytics/ingest',bad,token=token)[0]==400
             assert req('/api/analytics/overview?scope=lifetime',cookie=cookie)[1]['total_notes']==1
@@ -60,3 +75,4 @@ def http():
             assert req('/api/agent/analytics/overview',token=token)[0]==401
         finally:proc.terminate();proc.wait()
 if __name__=='__main__':unit();http();print('analytics unit and HTTP tests passed')
+

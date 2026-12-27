@@ -98,3 +98,10 @@ python sync_skill_analytics.py --skill-script /path/to/XiaohongshuSkills/scripts
 python report_analytics.py page1.csv page2.csv --observed-at '2026-12-24T18:00:00+08:00' --scope unknown --expected-count 20
 ```
 上报地址默认 https://mi.eviehe.cn，可通过 `MI_ANALYTICS_URL` 覆盖。验证真实结果后再用本地定时器每日执行；暂不启用无人值守同步。代码不包含远端登录凭据或账号数据。
+
+
+### V2 数据诊断
+- 同统计口径下各非空字段独立取最新快照，保留来源及采集时间；比率由同一快照的分子和观看数计算，不混用口径。历史快照仍原样保存。
+- 发布以来支持 2/6/24/72/168 小时同生命周期对比，仅取落在页面所示容差内的真实快照；不插值、不补造。
+- 详情可记录实际修改时间和内容，使用修改前真实快照，并展示同来源 6/24/48 小时增量。实验接口仅登录用户可写，Agent 令牌权限不扩大。
+- 官方后台 CSV 须包含真实笔记 ID；新增字段别名。现有 Skill 采集和上传命令保持兼容，官方缺失数据仍显示缺失。

@@ -4,6 +4,8 @@ from datetime import datetime, timezone, timedelta
 
 METRICS = ('impressions','views','likes','saves','comments','shares','follows','ctr','avg_view_seconds','danmaku')
 ALIASES = {'曝光':'impressions','曝光量':'impressions','展现量':'impressions','观看':'views','观看量':'views','阅读量':'views','点赞':'likes','点赞量':'likes','收藏':'saves','收藏量':'saves','评论':'comments','评论量':'comments','分享':'shares','分享量':'shares','涨粉':'follows','涨粉数':'follows','封面点击率':'ctr','人均观看时长':'avg_view_seconds','弹幕':'danmaku'}
+# Accept official CSV column variants without changing the Skill schema.
+ALIASES.update({'曝光数':'impressions','观看数':'views','点赞数':'likes','收藏数':'saves','评论数':'comments','分享数':'shares','笔记涨粉':'follows','平均观看时长':'avg_view_seconds','点击率':'ctr'})
 SCOPES = ('lifetime','7d','30d','unknown')
 TZ = timezone(timedelta(hours=8))
 def init(c):
@@ -14,6 +16,8 @@ def init(c):
     CREATE TABLE IF NOT EXISTS mi_analytics_snapshots(note_id TEXT NOT NULL, observed_at INTEGER NOT NULL, scope TEXT NOT NULL, source TEXT NOT NULL, metrics TEXT NOT NULL, PRIMARY KEY(note_id,observed_at,scope,source));
     CREATE INDEX IF NOT EXISTS mi_analytics_recent ON mi_analytics_snapshots(note_id,scope,observed_at DESC);
     CREATE TABLE IF NOT EXISTS mi_analytics_account(observed_at INTEGER PRIMARY KEY, followers INTEGER NOT NULL, source TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS mi_analytics_experiments(id INTEGER PRIMARY KEY, note_id TEXT NOT NULL, changed_at INTEGER NOT NULL, change_summary TEXT NOT NULL, before_metrics TEXT NOT NULL);
+    CREATE INDEX IF NOT EXISTS mi_analytics_experiments_note ON mi_analytics_experiments(note_id,changed_at);
     CREATE TABLE IF NOT EXISTS mi_analytics_runs(id INTEGER PRIMARY KEY, received_at INTEGER NOT NULL, observed_at INTEGER NOT NULL, source TEXT NOT NULL, note_count INTEGER NOT NULL, scope TEXT NOT NULL);
     """)
 def timestamp(v, default=None):
@@ -55,7 +59,7 @@ def parse_csv(s):
     for row in reader:
         if not any(row.values()):continue
         if len(out)>=1000:raise ValueError('每批最多1000篇')
-        out.append({'note_id':row.get('_id') or row.get('note_id') or row.get('笔记ID') or row.get('笔记id'),'title':row.get('标题') or row.get('笔记标题') or row.get('title') or '', 'published_at':row.get('发布时间') or row.get('published_at'), 'metrics':{ALIASES.get(k,k):v for k,v in row.items() if k in ALIASES or k in METRICS}})
+        out.append({'note_id':row.get('_id') or row.get('note_id') or row.get('笔记ID') or row.get('笔记id'),'title':row.get('标题') or row.get('笔记标题') or row.get('title') or '', 'published_at':row.get('发布时间') or row.get('笔记首发时间') or row.get('published_at'), 'metrics':{ALIASES.get(k,k):v for k,v in row.items() if k in ALIASES or k in METRICS}})
     return out
 def ingest(c,data):
     if not isinstance(data,dict):raise ValueError('上报格式错误')
@@ -104,15 +108,40 @@ def overview(c,scope):
     posts={id:json.loads(raw) for id,raw in c.execute('SELECT id,payload FROM mi_posts')}
     query="""SELECT n.note_id,n.title,n.published_at,n.post_id,n.category,s.observed_at,s.source,s.metrics
     FROM mi_analytics_notes n JOIN mi_analytics_snapshots s ON s.rowid=(SELECT rowid FROM mi_analytics_snapshots x WHERE x.note_id=n.note_id AND x.scope=? ORDER BY observed_at DESC,rowid DESC LIMIT 1) ORDER BY n.published_at DESC,n.note_id"""
+    # Merge non-null fields only within the selected scope. Raw snapshots remain
+    # immutable. Rates use pairs from the same observation (not cross-source).
+    snapshots={}
+    for nid,at,source,raw in c.execute('SELECT note_id,observed_at,source,metrics FROM mi_analytics_snapshots WHERE scope=? ORDER BY observed_at DESC,rowid DESC',(scope,)):
+        snapshots.setdefault(nid,[]).append(dict(observed_at=at,source=source,metrics=json.loads(raw)))
     for nid,title,published,pid,category,at,source,metrics in c.execute(query,(scope,)):
         post=posts.get(pid,{})
-        delta=None
-        if scope=='lifetime':
-            prev=c.execute('SELECT observed_at,metrics FROM mi_analytics_snapshots WHERE note_id=? AND scope=? AND source=? AND observed_at<? ORDER BY observed_at DESC LIMIT 1',(nid,scope,source,at)).fetchone()
-            if prev:
-                before=json.loads(prev[1]);after=json.loads(metrics)
-                delta=dict(from_at=prev[0],metrics={k:after[k]-before[k] for k in METRICS if k not in ('ctr','avg_view_seconds') and after.get(k) is not None and before.get(k) is not None})
-        notes.append(dict(note_id=nid,title=title,published_at=published,post_id=pid,category=category,observed_at=at,source=source,metrics=json.loads(metrics),delta=delta,cover=(post.get('images') or [None])[0],tags=post.get('tags',[])))
+        rows=snapshots[nid]
+        merged,provenance,deltas,rates,rate_provenance={},{},{},{},{}
+        for key in METRICS:
+            matching=[r for r in rows if r['metrics'].get(key) is not None]
+            if not matching:continue
+            latest=matching[0]
+            merged[key]=latest['metrics'][key]
+            provenance[key]=dict(observed_at=latest['observed_at'],source=latest['source'])
+            if scope=='lifetime' and key not in ('ctr','avg_view_seconds'):
+                prev=next((r for r in matching[1:] if r['source']==latest['source'] and r['observed_at']<latest['observed_at']),None)
+                if prev:deltas[key]=merged[key]-prev['metrics'][key]
+        for key in METRICS:merged.setdefault(key,None)
+        for key in ('likes','saves','comments','shares','follows'):
+            pair=next((r for r in rows if r['metrics'].get(key) is not None and (r['metrics'].get('views') or 0)>0),None)
+            if pair:
+                rates[key]=pair['metrics'][key]/pair['metrics']['views']
+                rate_provenance[key]=dict(observed_at=pair['observed_at'],source=pair['source'])
+        lifecycle={}
+        if scope=='lifetime' and published:
+            for hours,tol in ((2,1),(6,2),(24,4),(72,8),(168,12)):
+                target=published+hours*3600
+                candidates=[r for r in rows if abs(r['observed_at']-target)<=tol*3600 and r['observed_at']>=published and r['metrics'].get('views') is not None]
+                if not candidates:continue
+                nearest=min(candidates,key=lambda r:(abs(r['observed_at']-target),-sum(v is not None for v in r['metrics'].values())))
+                m=nearest['metrics']
+                lifecycle[str(hours)]=dict(**nearest,age_hours=round((nearest['observed_at']-published)/3600,2),rates={k:m[k]/m['views'] for k in ('likes','saves','comments','shares','follows') if m.get(k) is not None and m['views']>0})
+        notes.append(dict(note_id=nid,title=title,published_at=published,post_id=pid,category=category,observed_at=at,source=source,metrics=merged,provenance=provenance,rates=rates,rate_provenance=rate_provenance,delta=dict(metrics=deltas) if deltas else None,lifecycle=lifecycle,cover=(post.get('images') or [None])[0],tags=post.get('tags',[])))
     followers=c.execute('SELECT observed_at,followers,source FROM mi_analytics_account ORDER BY observed_at DESC LIMIT 1').fetchone()
     history=[dict(observed_at=a,followers=f) for a,f in c.execute('SELECT observed_at,followers FROM mi_analytics_account ORDER BY observed_at DESC LIMIT 365')][::-1]
     last=c.execute('SELECT received_at,observed_at,source,note_count,scope FROM mi_analytics_runs ORDER BY id DESC LIMIT 1').fetchone()
@@ -120,3 +149,30 @@ def overview(c,scope):
 def history(c,nid,scope):
     if scope not in SCOPES:raise ValueError('统计口径错误')
     return [dict(observed_at=a,source=s,metrics=json.loads(m)) for a,s,m in c.execute('SELECT observed_at,source,metrics FROM mi_analytics_snapshots WHERE note_id=? AND scope=? ORDER BY observed_at DESC,rowid DESC LIMIT 500',(nid,scope))][::-1]
+
+
+def add_experiment(c,data):
+    nid=data.get('note_id')
+    if not c.execute('SELECT 1 FROM mi_analytics_notes WHERE note_id=?',(nid,)).fetchone():raise ValueError('找不到笔记')
+    at=timestamp(data.get('changed_at'))
+    if at is None or at>int(time.time()):raise ValueError('不得记录未来或未知的修改时间')
+    summary=text(data.get('change_summary',''),2000)
+    if not summary:raise ValueError('请填写实际修改内容')
+    # Capture the actual recorded pre-edit snapshot, not made-up baseline values.
+    before=c.execute("SELECT observed_at,source,metrics FROM mi_analytics_snapshots WHERE note_id=? AND scope='lifetime' AND observed_at<=? ORDER BY observed_at DESC,rowid DESC LIMIT 1",(nid,at)).fetchone()
+    if not before:raise ValueError('缺少修改前发布以来快照')
+    if c.execute('SELECT 1 FROM mi_analytics_experiments WHERE note_id=? AND changed_at=? AND change_summary=?',(nid,at,summary)).fetchone():return {'ok':True}
+    c.execute('INSERT INTO mi_analytics_experiments(note_id,changed_at,change_summary,before_metrics) VALUES(?,?,?,?)',(nid,at,summary,json.dumps(dict(observed_at=before[0],source=before[1],metrics=json.loads(before[2])))))
+    return {'ok':True}
+def experiments(c,nid):
+    out=[]
+    history_rows=history(c,nid,'lifetime')
+    for ident,at,summary,raw in c.execute('SELECT id,changed_at,change_summary,before_metrics FROM mi_analytics_experiments WHERE note_id=? ORDER BY changed_at DESC',(nid,)):
+        before=json.loads(raw);checkpoints={}
+        for hours,tol in ((6,2),(24,4),(48,6)):
+            candidates=[r for r in history_rows if r['source']==before['source'] and r['observed_at']>at and abs(r['observed_at']-(at+hours*3600))<=tol*3600]
+            if candidates:
+                r=min(candidates,key=lambda r:abs(r['observed_at']-(at+hours*3600)))
+                checkpoints[str(hours)]=dict(observed_at=r['observed_at'],delta={k:r['metrics'][k]-v for k,v in before['metrics'].items() if k in METRICS and k not in ('ctr','avg_view_seconds') and v is not None and r['metrics'].get(k) is not None})
+        out.append(dict(id=ident,changed_at=at,change_summary=summary,before=before,checkpoints=checkpoints))
+    return out

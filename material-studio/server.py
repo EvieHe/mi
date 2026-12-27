@@ -419,6 +419,7 @@ class Handler(BaseHTTPRequestHandler):
             try:
                 if path.endswith('/overview'):return self.reply(200,analytics.overview(c,scope))
                 if path.endswith('/history'):return self.reply(200,{'items':analytics.history(c,q.get('note_id',[''])[0],scope)})
+                if not agent and path.endswith('/experiments'):return self.reply(200,{'items':analytics.experiments(c,q.get('note_id',[''])[0])})
                 return self.error(404,'not found')
             except ValueError as e:return self.error(400,str(e))
     def analytics_write(self,path,agent=False):
@@ -433,6 +434,7 @@ class Handler(BaseHTTPRequestHandler):
                 if not isinstance(data,dict):raise ValueError('请求格式错误')
                 c.execute('BEGIN IMMEDIATE')
                 if path.endswith('/ingest'):result=analytics.ingest(c,data)
+                elif path.endswith('/experiments'):result=analytics.add_experiment(c,data)
                 elif path.endswith('/bind'):
                     analytics.bind(c,data);result={'ok':True}
                 elif path.endswith('/token'):
@@ -760,5 +762,6 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     init()
     ThreadingHTTPServer((os.getenv('BIND','127.0.0.1'),PORT),Handler).serve_forever()
+
 
 
