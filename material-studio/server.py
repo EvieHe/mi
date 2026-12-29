@@ -48,6 +48,7 @@ def init():
         c.execute('CREATE TABLE IF NOT EXISTS mi_images (id TEXT PRIMARY KEY, mime TEXT NOT NULL, image BLOB NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_thumbnails (id TEXT PRIMARY KEY, image BLOB NOT NULL, created INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_reviews (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
+        c.execute('CREATE TABLE IF NOT EXISTS mi_archive (kind TEXT, entry TEXT, archived INTEGER NOT NULL, PRIMARY KEY(kind,entry))')
         c.execute('CREATE TABLE IF NOT EXISTS mi_posts (id TEXT PRIMARY KEY, payload TEXT NOT NULL, created INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_review_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
         c.execute('CREATE TABLE IF NOT EXISTS mi_ingest_tokens (token_hash TEXT PRIMARY KEY, expires INTEGER NOT NULL)')
@@ -272,6 +273,8 @@ def save_review(c,data,agent=False):
     old=json.loads(current[0]) if current else {}
     if old.get('revision',0)!=revision:raise ReviewConflict('稿件已在其他设备修改，请刷新后再编辑')
     if agent and (submit or (old and old.get('status')=='submitted')):raise ReviewConflict('Agent 不能提交或覆盖最终稿')
+    if c.execute("SELECT 1 FROM mi_archive WHERE kind='reviews' AND entry=?",(key,)).fetchone():
+        raise ReviewConflict('已归档，请先恢复')
     if not current and c.execute('SELECT count(*) FROM mi_reviews').fetchone()[0]>=500:raise ValueError('稿件数量已达上限')
     clean=[]
     existing_ids=None
@@ -501,10 +504,18 @@ class Handler(BaseHTTPRequestHandler):
             else:return self.error(404,'not found')
         elif not self.require():return
         if path=='/api/reviews':
-            with db() as c: rows=[json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_reviews ORDER BY updated DESC,rowid DESC LIMIT 500')]
+            with db() as c:
+                archived=dict(c.execute("SELECT entry,archived FROM mi_archive WHERE kind=?",("reviews",)))
+                rows=[json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_reviews ORDER BY updated DESC,rowid DESC LIMIT 500')]
+            for item in rows:
+                if item['id'] in archived:item['archivedAt']=archived[item['id']]
             return self.reply(200,{'items':rows})
         if path=='/api/posts':
-            with db() as c: posts=[json.loads(row[0]) for row in c.execute('SELECT payload FROM mi_posts ORDER BY created DESC,rowid DESC LIMIT 5000')]
+            with db() as c:
+                archived=dict(c.execute("SELECT entry,archived FROM mi_archive WHERE kind=?",("posts",)))
+                posts=[json.loads(row[0]) for row in c.execute('SELECT payload FROM mi_posts ORDER BY created DESC,rowid DESC LIMIT 5000')]
+            for item in posts:
+                if item['id'] in archived:item['archivedAt']=archived[item['id']]
             return self.reply(200,{'items':posts})
         if path.startswith('/api/posts/') and path.endswith('/download'):
             post_id=path[len('/api/posts/'):-len('/download')]
@@ -652,6 +663,27 @@ class Handler(BaseHTTPRequestHandler):
         except (ValueError,TypeError,UnicodeError):return self.error(400,'请求格式错误')
         if not isinstance(data,dict):return self.error(400,'请求格式错误')
         with AUTH_LOCK:
+            if path=='/api/archive':
+                if not self.require():return
+                entries=data.get('entries')
+                if type(data.get('archive')) is not bool or not isinstance(entries,list) or not 1<=len(entries)<=50:
+                    return self.error(400,'请选择 1 到 50 项')
+                with db() as c:
+                    c.execute('BEGIN IMMEDIATE')
+                    keys=[]
+                    for e in entries:
+                        if not isinstance(e,dict) or e.get('kind') not in ('posts','reviews') or not isinstance(e.get('id'),str):
+                            return self.error(400,'无效记录')
+                        kind,key=e['kind'],e['id']
+                        row=c.execute('SELECT payload FROM mi_'+kind+' WHERE id=?',(key,)).fetchone()
+                        item=json.loads(row[0]) if row else {}
+                        if not row or (kind=='reviews' and (item.get('status')!='submitted' or item.get('revision')!=e.get('revision'))):
+                            return self.error(409,'稿件已变化，请刷新')
+                        keys.append((kind,key))
+                    if data['archive']:
+                        c.executemany("INSERT OR IGNORE INTO mi_archive VALUES (?,?,?)",[(k,i,int(time.time())) for k,i in keys])
+                    else:c.executemany('DELETE FROM mi_archive WHERE kind=? AND entry=?',keys)
+                return self.reply(200,{'ok':True})
             if path=='/api/review-token':
                 if not self.require():return
                 with db() as c:
