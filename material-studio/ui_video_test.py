@@ -16,6 +16,7 @@ with tempfile.TemporaryDirectory() as d:
    page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,accept_downloads=True)
    page.goto(URL);page.locator('#password').fill('test-private-password');page.locator('#login button').click()
    page.locator('#videoTab').click();expect(page.locator('#videosPane')).to_be_visible();expect(page.locator('#materialsPane')).to_be_hidden()
+   expect(page.locator('#videoPrompt')).to_be_hidden();expect(page.locator('#videoPrompt')).to_have_value('')
    page.locator('#videoTitle').fill('视频回归验收')
    page.locator('#videoSource').set_input_files({'name':'sample.mp4','mimeType':'video/mp4','buffer':VIDEO})
    page.locator('#videoSubmit').click()
@@ -24,6 +25,9 @@ with tempfile.TemporaryDirectory() as d:
    card.locator('.video-worker summary').first.click();card.get_by_role('button',name='领取唯一生成任务').click();expect(card).to_contain_text('提交确认中')
    card.locator('.video-worker summary').first.click();card.get_by_placeholder('真实即梦回执 / 已确认存在的唯一任务标记').fill('offline-fixture')
    card.get_by_role('button',name='确认即梦已提交').click();expect(card).to_contain_text('正在生成')
+   j=page.request.get(URL+'/api/videos').json()['items'][0];assert j['creativeNotes']=='' and j['promptOrigin']=='none'
+   trace=page.request.post(URL+'/api/videos/'+j['id']+'/transition',headers={'Origin':URL,'X-Mi-Request':'1'},data={'revision':j['revision'],'action':'progress','message':'原创策划执行中','creativePlan':'标题候选：咪的祝福；字幕方案：按真实对白','actualPrompt':'实际使用的原创提示词','promptProviderRef':j['providerRef']});assert trace.ok,trace.text()
+   page.reload();expect(card).to_contain_text('原创策划执行中')
    card.locator('.video-worker summary').first.click()
    card.locator('.video-worker input[type=file]').set_input_files({'name':'result.mp4','mimeType':'video/mp4','buffer':VIDEO})
    card.get_by_role('button',name='上传带原声 MP4 成品').click();expect(card).to_contain_text('第1版成品')
@@ -33,6 +37,9 @@ with tempfile.TemporaryDirectory() as d:
    with page.expect_download() as download:card.get_by_role('link',name='下载 MP4').click()
    assert Path(download.value.path()).read_bytes()==VIDEO
    card.get_by_role('button',name='满意，完成').click();expect(card).to_contain_text('已验收')
+   card.get_by_text('完整生成复盘 / 状态记录',exact=True).click()
+   card.get_by_text('实际创作方案',exact=True).click();expect(card.get_by_text('标题候选：咪的祝福；字幕方案：按真实对白',exact=True)).to_be_visible()
+   card.get_by_text('实际提交提示词 · offline-fixture',exact=True).click();expect(card.get_by_text('实际使用的原创提示词',exact=True)).to_be_visible()
    # Direct owner UI replacement uses an explicit file selection and a confirmation dialog.
    replacement=VIDEO+b'\x00\x00\x00\x08free'
    card.locator('.video-replace summary').click()
@@ -52,5 +59,5 @@ with tempfile.TemporaryDirectory() as d:
     page.set_viewport_size({'width':width,'height':844});assert page.locator('#videosPane').evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
    page.locator('#postsTab').click();expect(page.locator('#postsPane')).to_be_visible();expect(page.locator('#videosPane')).to_be_hidden()
    browser.close()
-   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, owner replacement confirmation, current and historical exact downloads, mobile/desktop, existing tabs')
+   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, optional note hidden, persistent creative plan and actual prompt, owner replacement confirmation, current and historical exact downloads, mobile/desktop, existing tabs')
  finally:p.terminate();p.wait()

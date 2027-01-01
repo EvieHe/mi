@@ -170,6 +170,60 @@ with tempfile.TemporaryDirectory() as t:
         assert {x['id']:x for x in api('/api/videos')['items'] if x['id']!=a['id']}==before and api('/api/items')==catalog
         with sqlite3.connect(env['MI_DB']) as c:assert c.execute('SELECT 1 FROM mi_video_replace_grants WHERE digest=?',(new_hash,)).fetchone() is None
         print('ACCEPTED OWNER REPLACEMENT PASS: authenticated explicit upload, CSRF/stale/hash/active-state denial, no grant issuance, exact idempotent replay, original and all prior versions downloadable, consumed older grant cannot supersede it')
+        # New user notes remain optional, legacy default is derived read-only, explicit text is preserved.
+        from video_jobs import LEGACY_DEFAULT_PROMPT
+        no_notes=create('仅标题原片');assert no_notes['prompt']=='' and no_notes['creativeNotes']=='' and no_notes['promptOrigin']=='none'
+        explicit=api('/api/videos/create',{'title':'真实备注','prompt':LEGACY_DEFAULT_PROMPT})['item']
+        assert explicit['creativeNotes']==LEGACY_DEFAULT_PROMPT and explicit['promptOrigin']=='user'
+        distinct=api('/api/videos/create',{'title':'不同备注','prompt':'只调整台词'})['item'];assert distinct['creativeNotes']=='只调整台词'
+        legacy=create('旧系统默认')
+        with sqlite3.connect(env['MI_DB']) as c:
+            data=json.loads(c.execute('SELECT payload FROM mi_video_jobs WHERE id=?',(legacy['id'],)).fetchone()[0]);data.pop('promptOrigin');data['prompt']=LEGACY_DEFAULT_PROMPT
+            old_payload=json.dumps(data,ensure_ascii=False);c.execute('UPDATE mi_video_jobs SET payload=? WHERE id=?',(old_payload,legacy['id']))
+        legacy_view=next(x for x in api('/api/videos')['items'] if x['id']==legacy['id'])
+        assert legacy_view['creativeNotes']=='' and legacy_view['promptOrigin']=='legacy_default' and legacy_view['prompt']==LEGACY_DEFAULT_PROMPT
+        with sqlite3.connect(env['MI_DB']) as c:assert c.execute('SELECT payload FROM mi_video_jobs WHERE id=?',(legacy['id'],)).fetchone()[0]==old_payload
+        # A blocked submission (no provider acknowledgement) must never release the sole slot.
+        b=next(x for x in api('/api/videos')['items'] if x['id']==b['id']);assert b['status']=='submitting'
+        goal=upload(no_notes,'source');goal=tr(goal,'queue')
+        tr(goal,'claim',want=409)
+        terminal={'attempt':b['attempt'],'providerRef':'uncertain','providerStatus':'failed','message':'not enough evidence'}
+        tr(b,'provider_failed',want=409,**terminal)
+        b=tr(b,'block',message='提交结果未知')
+        tr(b,'provider_failed',want=409,**terminal);tr(goal,'claim',want=409)
+        b=tr(b,'resume');assert b['status']=='submitting' and b['attempt']==1
+        b=tr(b,'progress',message='原创策划已完成',creativePlan='原创剧情；标题候选；字幕策略')
+        assert b['history'][-1]['creativePlan']=='原创剧情；标题候选；字幕策略'
+        tr(b,'progress',want=409,message='未提交不能记录实际提示词',actualPrompt='未提交',promptProviderRef='unknown')
+        ref='MI-'+b['id']+'-A1'
+        tr(b,'submitted',want=409,providerRef=ref,actualPrompt='不匹配',promptProviderRef='wrong')
+        b=tr(b,'submitted',providerRef=ref,message='确认供应商已提交',actualPrompt='  实际第一段提示词\n',creativePlan='分段方案')
+        assert b['history'][-1]['actualPrompt']=='  实际第一段提示词\n' and b['history'][-1]['promptProviderRef']==ref
+        b=tr(b,'progress',message='第二段',actualPrompt='实际第二段提示词',promptProviderRef=ref+'-S2')
+        assert b['history'][-1]['promptProviderRef']==ref+'-S2'
+        prior_length=len(b['history']);p0=b
+        b=tr(b,'progress',message='第二段',actualPrompt='实际第二段提示词',promptProviderRef=ref+'-S2');assert b==p0
+        b=tr(b,'progress',message='第二段',actualPrompt='更正后实际提示词',promptProviderRef=ref+'-S2');assert len(b['history'])==prior_length+1
+        b=tr(b,'block',message='等待明确的终止凭据');tr(goal,'claim',want=409)
+        old_b=b.copy()
+        tr(b,'provider_failed',want=409,attempt=b['attempt'],providerRef='other',providerStatus='rejected',message='不匹配')
+        tr(b,'provider_failed',want=409,attempt=b['attempt']+1,providerRef=ref,providerStatus='rejected',message='不匹配')
+        tr(b,'provider_failed',want=400,attempt=b['attempt'],providerRef=ref,providerStatus='unknown',message='不确定')
+        tr(b,'provider_failed',want=400,attempt=b['attempt'],providerRef=ref,providerStatus='rejected',message='')
+        # Actual worker transition requires exact confirmed receipt, current attempt and terminal evidence.
+        code,body,_=req('/api/agent/videos/'+b['id']+'/transition',{'revision':b['revision'],'action':'provider_failed','attempt':b['attempt'],'providerRef':ref,'providerStatus':'rejected','message':'供应商明确终止，未产生本轮成品'},headers=auth)
+        assert code==200,(code,body);b=json.loads(body)['item'];assert b['status']=='provider_failed' and 'blockedFrom' not in b and b['attempt']==old_b['attempt']
+        assert b['history'][:-1]==old_b['history'] and b['history'][-1]['providerStatus']=='rejected' and b['history'][-1]['providerRef']==ref
+        assert b['source']==old_b['source'] and b['results']==old_b['results'] and b['providerRef']==old_b['providerRef']
+        tr(b,'resume',want=409);assert req('/api/agent/videos/'+b['id']+'/transition',{'revision':b['revision'],'action':'retry','message':'unauthorized automatic retry'},headers=auth)[0]==409
+        goal=tr(goal,'claim');goal=tr(goal,'submitted',providerRef='MI-'+goal['id']+'-A1');goal=upload(goal,'result')
+        tr(goal,'provider_failed',want=409,attempt=goal['attempt'],providerRef=goal['providerRef'],providerStatus='failed',message='已有本轮成品不可释放')
+        p.terminate();p.wait();p=start()
+        observed=api('/api/videos')['items'];assert next(x for x in observed if x['id']==b['id'])==b and next(x for x in observed if x['id']==goal['id'])==goal
+        assert req('/api/videos/'+b['id']+'/file/source',cookie=ck)[1]==MP4
+        assert api('/api/items')==catalog
+        print('PROVIDER TERMINAL PASS: uncertain submissions keep slot, exact receipt/attempt/terminal evidence required, no current result, retained source/history, next claim serialized, no worker retry, restart')
+        print('CREATIVE NOTES AND TRACE PASS: empty default, historical default derived without writes, real user notes preserved, plans and confirmed exact submitted prompts recorded per attempt/segment, idempotent progress')
         assert api('/api/videos')['worker']['enabled']
         api('/api/videos/revoke-worker',{})
         assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']

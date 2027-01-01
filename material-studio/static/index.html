@@ -34,9 +34,12 @@ button,a,.image,.post-title{touch-action:manipulation}.card{position:relative}.c
    <h2>新建生成任务</h2>
    <label>任务标题<input id="videoTitle" required maxlength="120" placeholder="例如：咪的夸张表情包"></label>
    <label>原视频（MP4 / MOV，最多80MB）<input id="videoSource" type="file" required accept="video/mp4,video/quicktime,.mp4,.mov"></label>
+   <p class="hint">只需标题和原视频，Agent 会按视频类型研究、策划原创改编，整理字幕、标题候选与实际生成提示词，成片及复盘记录回传。</p>
+   <details><summary>更多选项（可选）</summary>
    <label>角色参考图（可选，JPG / PNG）<input id="videoReference" type="file" accept="image/jpeg,image/png,.jpg,.jpeg,.png"></label>
-   <label>生成要求（可选，留空使用芒果角色替换默认规范）<textarea id="videoPrompt" maxlength="12000" placeholder="保留画面、动作、卡点；特别希望改动的地方…"></textarea></label>
+   <label>创作备注（可选）<textarea id="videoPrompt" maxlength="12000" placeholder="特别希望改动或保留的地方；留空由Agent独立策划"></textarea></label>
    <label>生成时长<select id="videoSeconds"><option value="0">按原片自动（最长15秒，超出分段评估）</option><option value="5">5秒</option><option value="9">9秒</option><option value="10">10秒</option><option value="14">14秒</option><option value="15">15秒</option></select></label>
+   </details>
    <p class="hint">固定：Seedance 2.0 Fast · 全能参考 · 9:16 · 720P · VIP 0积分畅用。一次只运行一个，付费即暂停。保留用户上传原声。</p>
    <button class="primary" id="videoSubmit" type="submit">上传并加入免费生成队列</button>
    <progress id="videoProgress" max="100" value="0" hidden></progress><p id="videoUploadStatus" role="status" aria-live="polite"></p>
@@ -402,7 +405,7 @@ function analyticsToken(){
 }
 $('#analyticsTab').onclick=()=>switchWorkspace('analytics');$('#analyticsRefresh').onclick=loadAnalytics;$('#analyticsImport').onclick=analyticsImport;$('#analyticsToken').onclick=analyticsToken;$('#analyticsScope').onchange=loadAnalytics;$('#analyticsSort').onchange=renderAnalytics;$('#analyticsSearch').oninput=renderAnalytics;
 
-const videoLabels={draft:'未完成上传',queued:'等待生成',submitting:'提交确认中',generating:'正在生成',blocked:'需要处理',awaiting_review:'待你验收',accepted:'已验收',imported:'已导入成品',cancelled:'已停止'};
+const videoLabels={draft:'未完成上传',queued:'等待生成',submitting:'提交确认中',generating:'正在生成',blocked:'阻塞待确认（保留占位）',provider_failed:'供应商终止（已释放占位）',awaiting_review:'待你验收',accepted:'已验收',imported:'已导入成品',cancelled:'已停止'};
 let videoLoadSeq=0,videoTimer=null;
 const videoPath=j=>'/api/videos/'+j.id;
 async function videoApi(path,data){
@@ -444,7 +447,7 @@ function videoPreview(j,key,label){
 }
 function videoCard(j){
  let card=el('article',undefined,'video-card'),head=el('div',undefined,'video-head'),title=el('strong',j.title),state=el('span',videoLabels[j.status]||j.status,'video-pill');head.append(title,state);card.append(head,el('small',(j.status==='imported'?'已有成片 · ':'任务 '+j.id+' · 第'+j.attempt+'次尝试 · ')+new Date(j.updated*1000).toLocaleString('zh-CN')));if(j.message)card.append(el('p',j.message,'video-note'));if(j.feedback)card.append(el('p','本轮调整：'+j.feedback,'hint'));
- if(j.status!=='imported'){let details=el('details');details.append(el('summary','生成要求'),el('p',j.prompt,'video-note'));card.append(details)}
+ if(j.status!=='imported'){let details=el('details');details.append(el('summary','创作备注（用户）'),el('p',j.creativeNotes||'未填写，由Agent独立策划','video-note'));if(j.promptOrigin==='legacy_default')details.append(el('small','旧版系统默认提示词不是用户指示。'));card.append(details)}
  let files=el('div',undefined,'video-files');if(j.source)files.append(videoLink(j,'source','下载原片'),videoPreview(j,'source','预览原片'));if(j.reference)files.append(videoLink(j,'reference','下载参考图'));card.append(files);
  const resultVersion=r=>r.version??r.attempt;
  const resultRow=(r,current=false)=>{let version=resultVersion(r),row=el('div',undefined,'video-result');row.append(el('strong',j.status==='imported'?'原始成片':(current?'当前成片 · ':'')+'第'+version+'版成品'),videoLink(j,'result-'+version,'下载 MP4'),videoPreview(j,'result-'+version,'预览成品'));return row};
@@ -469,7 +472,7 @@ function videoCard(j){
   };
   actions.append(replacement)
  }
- if(j.status==='awaiting_review'){btn(actions,'满意，完成','accept',{},'primary');let t=el('textarea');t.placeholder='哪里需要修改？';let b=el('button','按意见重新免费生成');b.onclick=()=>{if(!t.value.trim())return toast('请先填写修改意见');videoTransition(j,'retry',{message:t.value})};actions.append(t,b)}
+ if(['awaiting_review','provider_failed'].includes(j.status)){if(j.status==='awaiting_review')btn(actions,'满意，完成','accept',{},'primary');let t=el('textarea');t.placeholder='哪里需要修改？';let b=el('button','按意见重新免费生成');b.onclick=()=>{if(!t.value.trim())return toast('请先填写修改意见');videoTransition(j,'retry',{message:t.value})};actions.append(t,b)}
  // Worker controls use the same authenticated session and server-enforced revision checks.
  if(['queued','submitting','generating','blocked','awaiting_review'].includes(j.status)){
   let work=el('details',undefined,'video-worker');work.append(el('summary','生成执行记录 / Agent 操作'));
@@ -480,13 +483,15 @@ function videoCard(j){
   if(j.status==='submitting'){let t=fld('真实即梦回执 / 已确认存在的唯一任务标记');useText('确认即梦已提交','submitted',t,'providerRef')}
   if(['submitting','generating'].includes(j.status)){let t=fld('真实进度或阻塞原因');useText('记录进度','progress',t);useText('标记阻塞','block',t)}
   if(j.status==='blocked')btn(work,'恢复原尝试（不重新提交）','resume');
+  if(j.status==='generating'||(j.status==='blocked'&&j.blockedFrom==='generating')){let t=fld('仅当供应商明确终止本轮且没有成品时，填写真实终止提示或证据');let b=el('button','记录供应商终止（释放占位）');b.onclick=()=>{if(!t.value.trim())return toast('请填写真实终止证据');if(!confirm('确认供应商本轮已经明确失败、无在途生成、无本轮成品？不确定请保持阻塞。'))return;videoTransition(j,'provider_failed',{attempt:j.attempt,providerRef:j.providerRef,providerStatus:'failed',message:t.value})};work.append(b)}
   if(j.status==='generating'){
    if(!j.results.some(r=>r.attempt===j.attempt))uploadInput(work,'result','带原声 MP4 成品');
    else{let t=fld('验收记录：首中尾、角色、卡点、音画和具体不足');useText('验收通过，通知用户','review',t,'message',{quality:'pass'});useText('发现缺陷，保留成品','review',t,'message',{quality:'needs_changes'})}
   }
   if(j.status==='awaiting_review'&&j.quality==='needs_changes'&&j.attempt<2){let t=fld('记录最小范围的提示词优化');useText('执行一次免费质量重试','auto_retry',t)}
-  let history=el('details');history.append(el('summary','完整状态记录'));for(let h of j.history||[])history.append(el('p',new Date(h.at*1000).toLocaleString('zh-CN')+' '+(videoLabels[h.status]||h.status)+' '+h.message,'hint'));work.append(history);card.append(work)
+  card.append(work)
  }
+ if(j.history?.length){let history=el('details');history.append(el('summary','完整生成复盘 / 状态记录'));for(let h of j.history){let row=el('div',undefined,'video-note');row.append(el('p',new Date(h.at*1000).toLocaleString('zh-CN')+' · 第'+h.attempt+'次 · '+(videoLabels[h.status]||h.status)+' '+h.message,'hint'));if(h.providerStatus)row.append(el('p','供应商终止：'+h.providerStatus+' · '+h.providerRef,'hint'));if(h.creativePlan){let d=el('details');d.append(el('summary','实际创作方案'),el('p',h.creativePlan,'video-note'));row.append(d)}if(h.actualPrompt){let d=el('details');d.append(el('summary','实际提交提示词 · '+h.promptProviderRef),el('p',h.actualPrompt,'video-note'));row.append(d)}history.append(row)}card.append(history)}
  return card
 }
 $('#videoImportExisting').onclick=async()=>{

@@ -7,7 +7,7 @@ MAX_UPLOAD = 80*1024*1024
 VIDEO_QUOTA = 3*1024**3
 ACTIVE = {'submitting','generating','blocked'}
 ID = r'[a-f0-9]{32}'
-DEFAULT_PROMPT = '仅替换原片主角为同一只真实浅奶橘炸毛幼猫芒果，保留原片构图、背景、动作、节奏及自然随手拍质感。头大身小、圆润、粉鼻、奶油白圆嘴套、大眼、短圆猫爪、全程自然炸毛，露出两耳；不出现人体、人手或套人脸。只用用户提供的原片音轨，画面与声音同步。'
+LEGACY_DEFAULT_PROMPT = '仅替换原片主角为同一只真实浅奶橘炸毛幼猫芒果，保留原片构图、背景、动作、节奏及自然随手拍质感。头大身小、圆润、粉鼻、奶油白圆嘴套、大眼、短圆猫爪、全程自然炸毛，露出两耳；不出现人体、人手或套人脸。只用用户提供的原片音轨，画面与声音同步。'
 class Conflict(ValueError): pass
 
 def init(c):
@@ -51,24 +51,42 @@ def create(c,d):
     if len(all_jobs(c))>=500:raise ValueError('任务数已达上限')
     seconds=d.get('seconds',0)
     if type(seconds) is not int or not 0<=seconds<=15 or seconds in (1,2,3):raise ValueError('选择自动或4–15秒')
+    prompt=txt(d.get('prompt',''),12000)
     j={'id':uuid.uuid4().hex,'revision':0,'title':txt(d.get('title',''),120,True),
-       'prompt':txt(d.get('prompt',''),12000) or DEFAULT_PROMPT,'seconds':seconds,
+       'prompt':prompt,'promptOrigin':'user' if prompt else 'none','seconds':seconds,
        'status':'draft','source':None,'reference':None,'results':[],'attempt':0,'providerRef':'',
        'feedback':'','message':'','created':now(),'updated':now(),'quality':None,
        'history':[]}
     return write(c,j,True)
-def event(j,status,msg=''):
+def present(j):
+    """Expose effective user notes without ever rewriting historical payloads."""
+    prompt=j.get('prompt','')
+    origin=j.get('promptOrigin') or ('legacy_default' if prompt==LEGACY_DEFAULT_PROMPT else ('user' if prompt else 'none'))
+    return dict(j,creativeNotes='' if origin=='legacy_default' else prompt,promptOrigin=origin)
+def event(j,status,msg='',detail=None):
     j['status']=status;j['message']=msg
-    j['history'].append({'at':now(),'status':status,'message':msg,'attempt':j['attempt']})
+    j['history'].append({'at':now(),'status':status,'message':msg,'attempt':j['attempt'],**(detail or {})})
+def creative_trace(j,d,confirmed=False,submitted_ref=None):
+    """Plan is preparatory; an actual prompt requires a confirmed provider submission."""
+    trace={}
+    if 'creativePlan' in d:trace['creativePlan']=txt(d['creativePlan'],12000,True)
+    if 'actualPrompt' in d:
+        if not confirmed or not j.get('providerRef'):raise Conflict('尚未确认提交，不能记录实际提交提示词')
+        ref=txt(d.get('promptProviderRef',submitted_ref or ''),500,True)
+        if submitted_ref and ref!=submitted_ref:raise Conflict('实际提示词的提交回执不匹配')
+        txt(d['actualPrompt'],12000,True)  # Validate without stripping the submitted text.
+        trace.update(actualPrompt=d['actualPrompt'],promptProviderRef=ref)
+    elif 'promptProviderRef' in d:raise ValueError('请同时记录实际提交提示词')
+    return trace
 def revision(j,d):
     if type(d.get('revision')) is not int or j['revision']!=d['revision']:raise Conflict('任务状态已变化，请刷新')
 def transition(c,j,d,agent=False):
     revision(j,d);a=d.get('action');s=j['status']
-    if agent and a not in ('claim','submitted','progress','block','resume','review','auto_retry','notify'):
+    if agent and a not in ('claim','submitted','progress','block','resume','review','auto_retry','notify','provider_failed'):
         raise Conflict('Agent 无权审批、取消或新增用户任务')
     if a=='notify':
-        if not agent or s not in ('awaiting_review','accepted','blocked'):raise Conflict('当前状态不允许通知回执')
-        marker=f"{j['attempt']}:{'blocked' if s=='blocked' else 'result'}"
+        if not agent or s not in ('awaiting_review','accepted','blocked','provider_failed'):raise Conflict('当前状态不允许通知回执')
+        marker=f"{j['attempt']}:{'blocked' if s=='blocked' else ('provider_failed' if s=='provider_failed' else 'result')}"
         notices=j.setdefault('notices',[])
         if marker not in notices:notices.append(marker)
         return write(c,j)
@@ -81,23 +99,38 @@ def transition(c,j,d,agent=False):
         event(j,'submitting','唯一标识 MI-'+j['id']+'-A'+str(j['attempt'])+'；先核对即梦历史，再提交')
     elif a=='submitted' and s=='submitting':
         j['providerRef']=txt(d.get('providerRef',''),500,True)
-        event(j,'generating',txt(d.get('message',''),2000))
+        event(j,'generating',txt(d.get('message',''),2000),creative_trace(j,d,True,j['providerRef']))
     elif a=='progress' and s in ('submitting','generating'):
         message=txt(d.get('message',''),2000,True)
-        if j['message']==message:return j
-        event(j,s,message)
+        detail=creative_trace(j,d,s=='generating')
+        prev=j['history'][-1] if j['history'] else {}
+        if j['message']==message and all(prev.get(k)==v for k,v in detail.items()):return j
+        event(j,s,message,detail)
     elif a=='block' and s in ('submitting','generating'):
         j['blockedFrom']=s;event(j,'blocked',txt(d.get('message',''),2000,True))
+    elif a=='provider_failed':
+        if s!='generating' and not (s=='blocked' and j.get('blockedFrom')=='generating'):
+            raise Conflict('提交尚不确定或任务不在途，不能释放生成占位')
+        if not j['providerRef'] or txt(d.get('providerRef',''),500,True)!=j['providerRef']:
+            raise Conflict('必须匹配已确认的供应商回执')
+        if type(d.get('attempt')) is not int or d['attempt']!=j['attempt']:
+            raise Conflict('必须匹配当前尝试')
+        terminal=d.get('providerStatus')
+        if terminal not in ('rejected','failed'):raise ValueError('只能记录供应商明确拒绝或终止失败')
+        if any(x['attempt']==j['attempt'] for x in j['results']):raise Conflict('已有本轮成品，请走验收流程')
+        evidence=txt(d.get('message',''),4000,True)
+        j.pop('blockedFrom',None)
+        event(j,'provider_failed',evidence,{'providerStatus':terminal,'providerRef':j['providerRef']})
     elif a=='resume' and s=='blocked':
         if j.get('blockedFrom') not in ('submitting','generating'):raise Conflict('无法恢复，请人工核验')
         event(j,j.pop('blockedFrom'),'恢复原尝试，禁止重复提交')
     elif a=='review' and s=='generating' and j['results'] and j['results'][-1]['attempt']==j['attempt']:
         q=d.get('quality')
         if q not in ('pass','needs_changes'):raise ValueError('请选择验收结论')
-        j['quality']=q;event(j,'awaiting_review',txt(d.get('message',''),4000,True))
+        j['quality']=q;event(j,'awaiting_review',txt(d.get('message',''),4000,True),creative_trace(j,d,True))
     elif a=='accept' and s=='awaiting_review':
         event(j,'accepted','用户确认满意')
-    elif a=='retry' and s=='awaiting_review':
+    elif a=='retry' and s in ('awaiting_review','provider_failed'):
         j['feedback']=txt(d.get('message',''),4000,True)
         event(j,'queued','按反馈重新免费生成，历史成品保留')
     elif a=='auto_retry' and s=='awaiting_review' and j['quality']=='needs_changes' and j['attempt']<2:
@@ -325,7 +358,7 @@ def serve_file(h,db_path,j,key,download=False):
 def handle_get(h,db,db_path,path,agent=False):
     try:
         with db() as c:
-            if path=='/api/videos':return h.reply(200,{'items':all_jobs(c),**({} if agent else {'worker':worker_access(c)})})
+            if path=='/api/videos':return h.reply(200,{'items':[present(j) for j in all_jobs(c)],**({} if agent else {'worker':worker_access(c)})})
             m=re.fullmatch(r'/api/videos/('+ID+r')/file/(source|reference|result-[1-9][0-9]*)',path)
             if m:return serve_file(h,db_path,get(c,m[1]),m[2],urlsplit(h.path).query=='download=1')
         return h.error(404,'not found')
@@ -333,15 +366,15 @@ def handle_get(h,db,db_path,path,agent=False):
 
 def handle_post(h,db,db_path,min_disk,path,agent=False):
     try:
-        if path=='/api/videos/import-existing':return h.reply(200,{'item':import_existing(h,db,db_path,min_disk,agent)})
+        if path=='/api/videos/import-existing':return h.reply(200,{'item':present(import_existing(h,db,db_path,min_disk,agent))})
         m=re.fullmatch(r'/api/videos/('+ID+r')/replace-accepted',path)
         if m:
-            return h.reply(200,{'item':replace_accepted(h,db,db_path,min_disk,m[1],agent)})
+            return h.reply(200,{'item':present(replace_accepted(h,db,db_path,min_disk,m[1],agent))})
         m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
         if m:
             if agent and m[2]!='result':return h.error(403,'Agent 仅能上传成品')
-            return h.reply(200,{'item':upload(h,db,db_path,min_disk,m[1],m[2])})
-        d=h.payload(32*1024)
+            return h.reply(200,{'item':present(upload(h,db,db_path,min_disk,m[1],m[2]))})
+        d=h.payload(384*1024 if re.fullmatch(r'/api/videos/('+ID+r')/transition',path) else 32*1024)
         if not isinstance(d,dict):raise ValueError('请求格式错误')
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
@@ -356,7 +389,7 @@ def handle_post(h,db,db_path,min_disk,path,agent=False):
                 if not m:return h.error(404,'not found')
                 j=transition(c,get(c,m[1]),d,agent=agent)
             c.commit()
-        return h.reply(200,{'item':j})
+        return h.reply(200,{'item':present(j)})
     except Conflict as e:return h.error(409,str(e))
     except KeyError:return h.error(404,'任务不存在')
     except (ValueError,TypeError,UnicodeError) as e:return h.error(400,str(e))
