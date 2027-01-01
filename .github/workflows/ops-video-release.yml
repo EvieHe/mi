@@ -1,0 +1,97 @@
+name: Release verified Mi video module to existing workbench
+on:
+  push:
+    branches: [ops/video-module-20270101]
+    paths: ['.github/workflows/ops-video-release.yml']
+permissions:
+  contents: read
+concurrency:
+  group: tencent-mi-material-studio
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: mi-material-studio
+    defaults:
+      run:
+        working-directory: material-studio
+    env:
+      SSH_HOST: ${{ vars.TENCENT_SSH_HOST }}
+      SSH_USER: ${{ vars.TENCENT_SSH_USER }}
+      SSH_PRIVATE_KEY: ${{ secrets.TENCENT_SSH_PRIVATE_KEY }}
+      SSH_KNOWN_HOSTS: ${{ secrets.TENCENT_SSH_KNOWN_HOSTS }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+      - name: Verify exact tested product source
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "9d2fcff0572cc659730b741869ca0307cc178e39"
+          git diff --exit-code HEAD^ HEAD -- .
+          python3 -m py_compile server.py analytics.py video_jobs.py
+      - name: Verify pinned existing SSH authorization
+        shell: bash
+        run: |
+          set -euo pipefail
+          for name in SSH_HOST SSH_USER SSH_PRIVATE_KEY SSH_KNOWN_HOSTS; do
+            [[ -n "${!name}" ]] || { echo "::error::Missing existing environment configuration: $name"; exit 1; }
+          done
+          [[ "$SSH_HOST" =~ ^[a-zA-Z0-9.-]+$ && "$SSH_USER" =~ ^[a-zA-Z0-9_-]+$ ]]
+          umask 077
+          mkdir -p ~/.ssh
+          printf '%b\n' "$SSH_PRIVATE_KEY" | tr -d '\r' > ~/.ssh/mi_deploy
+          printf '%s\n' "$SSH_KNOWN_HOSTS" > ~/.ssh/known_hosts
+          ssh-keygen -y -f ~/.ssh/mi_deploy >/dev/null
+          ssh-keygen -F "$SSH_HOST" -f ~/.ssh/known_hosts >/dev/null
+      - name: Backup existing workbench and deploy only this service
+        shell: bash
+        run: |
+          set -euo pipefail
+          ssh_cmd=(ssh -i "$HOME/.ssh/mi_deploy" -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes -o ConnectTimeout=15)
+          target="$SSH_USER@$SSH_HOST"
+          "${ssh_cmd[@]}" "$target" 'set -eu
+            d="$HOME/mi-material-studio"
+            test -d "$d" && test ! -L "$d" && test -f "$d/.mi-owned" && test -f "$d/.env"
+            cd "$d"
+            grep -qx "MI_PORT=8765" .env
+            docker compose ps --status running | grep -q workspace
+            curl -fsS --max-time 5 http://127.0.0.1:8765/healthz >/dev/null
+            docker compose exec -T workspace python -' <<'PY'
+          import os, sqlite3, pathlib, shutil
+          p=pathlib.Path(os.environ["MI_DB"]); assert p.is_file()
+          target=p.parent/"mi-before-video-20270101.sqlite3"
+          assert shutil.disk_usage(p.parent).free>p.stat().st_size+1024**3
+          if not target.exists():
+              with sqlite3.connect(p) as src, sqlite3.connect(target) as dst:
+                  src.backup(dst)
+                  assert dst.execute("pragma quick_check").fetchone()[0]=="ok"
+          print("Backup confirmed; existing database preserved.")
+          PY
+          rsync -az -e "ssh -i $HOME/.ssh/mi_deploy -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o BatchMode=yes" \
+            Dockerfile .dockerignore compose.yaml deploy.sh server.py analytics.py video_jobs.py seed.json static README.md "$target:mi-material-studio/"
+          "${ssh_cmd[@]}" "$target" 'set -eu
+            cd "$HOME/mi-material-studio"
+            docker compose build workspace
+            docker compose up -d --wait --wait-timeout 90 workspace
+            curl -fsS --max-time 5 http://127.0.0.1:8765/healthz
+            docker compose exec -T workspace python -' <<'PY'
+          import sqlite3, os, urllib.request, urllib.error
+          from pathlib import Path
+          base="http://127.0.0.1:8765"
+          for route in ("/api/items","/api/videos"):
+              try:urllib.request.urlopen(base+route,timeout=5)
+              except urllib.error.HTTPError as e: assert e.code==401,(route,e.code)
+              else:raise AssertionError("unauthenticated access")
+          with sqlite3.connect(os.environ["MI_DB"]) as c:
+              assert c.execute("pragma quick_check").fetchone()[0]=="ok"
+              for name in ("storage","mi_reviews","mi_posts","mi_video_jobs"):
+                  c.execute("select count(*) from "+name).fetchone()
+          assert "videoTab" in Path("/app/static/index.html").read_text()
+          assert Path("/app/video_jobs.py").is_file()
+          print("Production health, private access, intact tables and video module verified.")
+          PY
+      - name: Remove runner SSH material
+        if: always()
+        run: rm -f ~/.ssh/mi_deploy
