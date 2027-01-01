@@ -102,9 +102,55 @@ with tempfile.TemporaryDirectory() as t:
         assert req('/api/videos/'+received['id']+'/file/result-1',cookie=ck)[1]==agent_clip
         assert req(agent_import,agent_clip,headers=ah)[0]==403
         assert next(x for x in api('/api/videos')['items'] if x['id']==b['id'])==b
+        # Replacement can mutate only an exact accepted job/revision and one approved file.
+        a=next(x for x in api('/api/videos')['items'] if x['id']==a['id'])
+        original=a.copy();before={x['id']:x for x in api('/api/videos')['items'] if x['id']!=a['id']}
+        catalog=api('/api/items');replacement=MP4+b'approved current V3';rh=hashlib.sha256(replacement).hexdigest()
+        rep='/api/agent/videos/'+a['id']+'/replace-accepted';owner_rep='/api/videos/'+a['id']+'/replace-accepted'
+        hdr=dict(auth,**{'X-Mi-Revision':str(a['revision']),'X-Mi-Content-SHA256':rh,'Content-Type':'video/mp4'})
+        assert req(rep,replacement,headers={k:v for k,v in hdr.items() if k!='Authorization'})[0]==401
+        assert req(owner_rep,replacement,cookie=ck,headers=hdr)[0]==403
+        assert req('/api/agent/videos/'+a['id']+'/upload/result',replacement,headers=hdr)[0]==409
+        assert req(rep,replacement,headers=hdr)[0]==403
+        with sqlite3.connect(env['MI_DB']) as c:
+            c.execute('INSERT INTO mi_video_replace_grants VALUES(?,?,?,?,?,NULL)',(a['id'],a['revision'],rh,len(replacement),int(time.time())-1))
+        assert req(rep,replacement,headers=hdr)[0]==403
+        with sqlite3.connect(env['MI_DB']) as c:
+            c.execute('UPDATE mi_video_replace_grants SET expires=? WHERE job_id=?',(int(time.time())+600,a['id']))
+            c.execute('INSERT INTO mi_video_replace_grants VALUES(?,?,?,?,?,NULL)',(a['id'],a['revision']-1,rh,len(replacement),int(time.time())+600))
+            c.execute('INSERT INTO mi_video_replace_grants VALUES(?,?,?,?,?,NULL)',(received['id'],received['revision'],rh,len(replacement),int(time.time())+600))
+        assert req(rep,replacement,headers=dict(hdr,**{'X-Mi-Revision':str(a['revision']-1)}))[0]==409
+        assert req('/api/agent/videos/'+b['id']+'/replace-accepted',replacement,headers=hdr)[0]==403
+        assert req('/api/agent/videos/'+received['id']+'/replace-accepted',replacement,headers=dict(hdr,**{'X-Mi-Revision':str(received['revision'])}))[0]==409
+        assert req(rep,replacement+b'x',headers=hdr)[0]==403
+        assert req(rep,replacement[:-1]+b'x',headers=hdr)[0]==403
+        assert req(rep,replacement,headers=dict(hdr,**{'X-Mi-Content-SHA256':'0'*64}))[0]==403
+        # Two exact requests (response-loss retry or race) consume one grant and add one version.
+        with concurrent.futures.ThreadPoolExecutor(2) as e:
+            responses=list(e.map(lambda _:req(rep,replacement,headers=hdr),range(2)))
+        assert [x[0] for x in responses]==[200,200],responses
+        a=json.loads(responses[0][1])['item'];assert a==json.loads(responses[1][1])['item'];assert a['status']=='accepted' and a['attempt']==original['attempt'] and a['revision']==original['revision']+1
+        assert a['currentResultVersion']==3 and a['results'][:-1]==original['results'] and a['source']==original['source'] and a['reference']==original['reference'] and a['providerRef']==original['providerRef']
+        assert a['history'][:-1]==original['history'] and a['results'][-1]['sha256']==rh and a['results'][-1]['replacement'] is True
+        for n in (1,2):assert req('/api/videos/'+a['id']+'/file/result-'+str(n),cookie=ck)[1]==MP4
+        assert req('/api/videos/'+a['id']+'/file/source',cookie=ck)[1]==MP4
+        assert req('/api/agent/videos/'+a['id']+'/file/result-3',headers=auth)[1]==replacement
+        assert req('/api/videos/'+a['id']+'/file/result-3',cookie=ck)[1]==replacement
+        assert req(rep,replacement[:-1]+b'x',headers=hdr)[0]==403
+        assert req(rep,replacement,headers=dict(hdr,**{'X-Mi-Revision':str(a['revision'])}))[0]==403
+        with sqlite3.connect(env['MI_DB']) as c:
+            assert c.execute('SELECT consumed_version FROM mi_video_replace_grants WHERE job_id=? AND revision=? AND digest=?',(a['id'],original['revision'],rh)).fetchone()==(3,)
+            assert c.execute('SELECT consumed_version FROM mi_video_replace_grants WHERE job_id=? AND revision=? AND digest=?',(a['id'],original['revision']-1,rh)).fetchone()==(None,)
+        p.terminate();p.wait();p=start()
+        assert next(x for x in api('/api/videos')['items'] if x['id']==a['id'])==a
+        assert json.loads(req(rep,replacement,headers=hdr)[1])['item']==a
+        assert {x['id']:x for x in api('/api/videos')['items'] if x['id']!=a['id']}==before
+        assert api('/api/items')==catalog
+        print('ACCEPTED REPLACEMENT PASS: exact job/revision/hash/size/expiry, no owner or worker bypass, stale/mismatched requests denied, concurrent idempotent replay, preserved prior files/source/provider/attempt and all unrelated jobs/catalog, durable restart')
         assert api('/api/videos')['worker']['enabled']
         api('/api/videos/revoke-worker',{})
         assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']
+        assert req(rep,replacement,headers=hdr)[0]==401
         print('SCOPED WORKER PASS: private queue read, file download, notification receipt, denied owner actions and unrelated endpoints, immediate revocation')
         print('VIDEO QUEUE PASS: authentication, CSRF, upload, private Range download, atomic single claim, uncertain-submit block/resume, first and second attempt, bounded auto retry, saved versions, durable restart, existing catalog')
     finally:p.terminate();p.wait()

@@ -14,14 +14,16 @@ def init(c):
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_worker_tokens (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)')
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_import_grants (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, job_id TEXT)')
+    c.execute('CREATE TABLE IF NOT EXISTS mi_video_replace_grants (job_id TEXT NOT NULL, revision INTEGER NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL, expires INTEGER NOT NULL, consumed_version INTEGER, PRIMARY KEY(job_id, revision, digest))')
 
 def now(): return int(time.time())
-def worker_authorized(h,db):
+def worker_authorized_in(h,c):
     match=re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})',h.headers.get('Authorization',''))
     if not match:return False
     digest=hashlib.sha256(match[1].encode('ascii')).hexdigest()
-    with db() as c:
-        return bool(c.execute('SELECT 1 FROM mi_video_worker_tokens WHERE digest=? AND expires>? AND revoked=0',(digest,now())).fetchone())
+    return bool(c.execute('SELECT 1 FROM mi_video_worker_tokens WHERE digest=? AND expires>? AND revoked=0',(digest,now())).fetchone())
+def worker_authorized(h,db):
+    with db() as c:return worker_authorized_in(h,c)
 def worker_access(c):
     row=c.execute('SELECT count(*),max(expires) FROM mi_video_worker_tokens WHERE expires>? AND revoked=0',(now(),)).fetchone()
     return {'enabled':bool(row[0]),'expires':row[1]}
@@ -210,10 +212,82 @@ def import_existing(h,db,db_path,min_disk,agent=False):
         if tmp:tmp.unlink(missing_ok=True)
         if final:final.unlink(missing_ok=True)
 
+def result_version(meta):return meta.get('version',meta['attempt'])
+
+def replacement_target(c,key,rev,digest,n):
+    """No endpoint can issue this grant; an owner/deployer must register it explicitly.
+    Resolve an exact unused approval, or an idempotent retry of its current result."""
+    grant=c.execute('SELECT bytes,expires,consumed_version FROM mi_video_replace_grants WHERE job_id=? AND revision=? AND digest=?',(key,rev,digest)).fetchone()
+    if not grant or grant[0]!=n or grant[1]<=now():raise PermissionError('单次替换授权缺失、已过期或文件大小不匹配')
+    j=get(c,key)
+    if j['status']!='accepted' or not j['results']:raise Conflict('仅可替换已验收成片')
+    if grant[2] is not None:
+        if j.get('currentResultVersion')!=grant[2] or not any(result_version(m)==grant[2] and m.get('sha256')==digest and m['bytes']==n for m in j['results']):
+            raise Conflict('替换授权已使用，当前成片已变化')
+        return j,True
+    revision(j,{'revision':rev})
+    return j,False
+
+def read_replacement(h,n,out=None):
+    filehash=hashlib.sha256();head=h.rfile.read(min(n,32));mime,ext=mime_of('result',head)
+    left=n-len(head);filehash.update(head)
+    if out:out.write(head)
+    while left:
+        data=h.rfile.read(min(left,1024*1024))
+        if not data:raise ValueError('上传不完整')
+        if out:out.write(data)
+        filehash.update(data);left-=len(data)
+    return mime,ext,filehash.hexdigest()
+
+def replace_accepted(h,db,db_path,min_disk,key):
+    """Append the exact approved MP4 as the current result; retain all old result bytes.
+    This is not another generation attempt and does not reopen an accepted job."""
+    n=int(h.headers.get('Content-Length','0'))
+    rev=int(h.headers.get('X-Mi-Revision','-1'))
+    digest=h.headers.get('X-Mi-Content-SHA256','')
+    if not 12<=n<=MAX_UPLOAD or rev<0:raise ValueError('成品大小或任务版本无效')
+    if not re.fullmatch(r'[a-f0-9]{64}',digest):raise PermissionError('缺少单文件替换授权')
+    with db() as c:_,replayed=replacement_target(c,key,rev,digest,n)
+    if replayed:
+        # An exact response-loss retry consumes no additional disk or revision.
+        if read_replacement(h,n)[2]!=digest:raise PermissionError('成品与单文件替换授权不匹配')
+        with db() as c:
+            if not worker_authorized_in(h,c):raise PermissionError('视频执行授权无效或过期')
+            j,replayed=replacement_target(c,key,rev,digest,n)
+            if not replayed:raise Conflict('替换授权已变化')
+            return j
+    root=file_dir(db_path);root.mkdir(parents=True,exist_ok=True)
+    if sum(p.stat().st_size for p in root.iterdir() if p.is_file())+n>VIDEO_QUOTA or shutil.disk_usage(root).free-n<min_disk:raise OSError('视频空间不足')
+    tmp=None;final=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root,delete=False) as out:
+            tmp=Path(out.name);mime,ext,actual=read_replacement(h,n,out)
+            out.flush();os.fsync(out.fileno())
+        if actual!=digest:raise PermissionError('成品与单文件替换授权不匹配')
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if not worker_authorized_in(h,c):raise PermissionError('视频执行授权无效或过期')
+            j,replayed=replacement_target(c,key,rev,digest,n)
+            if replayed:return j
+            if sum(p.stat().st_size for p in root.iterdir() if p.is_file())>VIDEO_QUOTA:raise OSError('视频空间不足')
+            version=max(result_version(m) for m in j['results'])+1
+            filename=key+'-result-'+secrets.token_hex(12)+'.'+ext;final=root/filename
+            os.replace(tmp,final);tmp=None
+            j['results'].append({'file':filename,'mime':mime,'bytes':n,'at':now(),'attempt':j['attempt'],'version':version,'sha256':digest,'replacement':True})
+            j['currentResultVersion']=version
+            event(j,'accepted','用户确认替换为第'+str(version)+'版成片；历史版本与原片保留，未新增生成任务。')
+            ans=write(c,j)
+            consumed=c.execute('UPDATE mi_video_replace_grants SET consumed_version=? WHERE job_id=? AND revision=? AND digest=? AND consumed_version IS NULL',(version,key,rev,digest))
+            if consumed.rowcount!=1:raise Conflict('替换授权已使用')
+            c.commit();final=None;return ans
+    finally:
+        if tmp:tmp.unlink(missing_ok=True)
+        if final:final.unlink(missing_ok=True)
+
 def serve_file(h,db_path,j,key,download=False):
     if key in ('source','reference'):meta=j.get(key)
     elif re.fullmatch(r'result-[1-9][0-9]*',key):
-        attempt=int(key.split('-')[1]);meta=next((m for m in j['results'] if m['attempt']==attempt),None)
+        version=int(key.split('-')[1]);meta=next((m for m in j['results'] if result_version(m)==version),None)
     else:meta=None
     if not meta:return h.error(404,'文件不存在')
     root=file_dir(db_path).resolve();p=(root/meta['file']).resolve()
@@ -255,6 +329,10 @@ def handle_get(h,db,db_path,path,agent=False):
 def handle_post(h,db,db_path,min_disk,path,agent=False):
     try:
         if path=='/api/videos/import-existing':return h.reply(200,{'item':import_existing(h,db,db_path,min_disk,agent)})
+        m=re.fullmatch(r'/api/videos/('+ID+r')/replace-accepted',path)
+        if m:
+            if not agent:return h.error(403,'替换成品须先登记单文件专用授权')
+            return h.reply(200,{'item':replace_accepted(h,db,db_path,min_disk,m[1])})
         m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
         if m:
             if agent and m[2]!='result':return h.error(403,'Agent 仅能上传成品')
