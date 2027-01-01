@@ -1,5 +1,5 @@
 """Browser acceptance using a real silent test MP4; no actual Jimeng generation."""
-import base64, hashlib, json, os, secrets, shutil, sqlite3, subprocess, sys, tempfile, time, urllib.request
+import base64, os, shutil, subprocess, sys, tempfile, time, urllib.request
 from pathlib import Path
 from playwright.sync_api import sync_playwright, expect
 ROOT=Path(__file__).parent
@@ -33,14 +33,13 @@ with tempfile.TemporaryDirectory() as d:
    with page.expect_download() as download:card.get_by_role('link',name='下载 MP4').click()
    assert Path(download.value.path()).read_bytes()==VIDEO
    card.get_by_role('button',name='满意，完成').click();expect(card).to_contain_text('已验收')
-   # Simulate the legitimate deployment registering one exact replacement approval.
-   with sqlite3.connect(d+'/db.sqlite') as c:
-    j=json.loads(c.execute('SELECT payload FROM mi_video_jobs').fetchone()[0]);assert j['status']=='accepted'
-    token=secrets.token_urlsafe(32);replacement=VIDEO+b'\x00\x00\x00\x08free';rh=hashlib.sha256(replacement).hexdigest()
-    c.execute('INSERT INTO mi_video_worker_tokens VALUES(?,?,0)',(hashlib.sha256(token.encode()).hexdigest(),int(time.time())+600))
-    c.execute('INSERT INTO mi_video_replace_grants VALUES(?,?,?,?,?,NULL)',(j['id'],j['revision'],rh,len(replacement),int(time.time())+600))
-   req=urllib.request.Request(URL+'/api/agent/videos/'+j['id']+'/replace-accepted',data=replacement,headers={'Authorization':'Bearer '+token,'Content-Type':'video/mp4','X-Mi-Revision':str(j['revision']),'X-Mi-Content-SHA256':rh})
-   with urllib.request.urlopen(req) as resp:assert resp.status==200 and json.load(resp)['item']['currentResultVersion']==2
+   # Direct owner UI replacement uses an explicit file selection and a confirmation dialog.
+   replacement=VIDEO+b'\x00\x00\x00\x08free'
+   card.locator('.video-replace summary').click()
+   card.locator('.video-replace input[type=file]').set_input_files({'name':'revised.mp4','mimeType':'video/mp4','buffer':replacement})
+   page.once('dialog',lambda dialog:dialog.accept())
+   card.get_by_role('button',name='替换当前成片').click()
+   expect(card).to_contain_text('当前成片 · 第2版成品')
    page.reload();expect(card).to_contain_text('已验收');expect(card).to_contain_text('当前成片 · 第2版成品')
    latest=card.locator('.video-result').filter(has_text='当前成片');expect(latest).to_be_visible()
    older=card.locator('details').filter(has_text='历史成品（1版）');expect(older.locator('.video-result')).to_be_hidden()
@@ -53,5 +52,5 @@ with tempfile.TemporaryDirectory() as d:
     page.set_viewport_size({'width':width,'height':844});assert page.locator('#videosPane').evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
    page.locator('#postsTab').click();expect(page.locator('#postsPane')).to_be_visible();expect(page.locator('#videosPane')).to_be_hidden()
    browser.close()
-   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, mobile/desktop, existing tabs')
+   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, owner replacement confirmation, current and historical exact downloads, mobile/desktop, existing tabs')
  finally:p.terminate();p.wait()

@@ -109,7 +109,11 @@ with tempfile.TemporaryDirectory() as t:
         rep='/api/agent/videos/'+a['id']+'/replace-accepted';owner_rep='/api/videos/'+a['id']+'/replace-accepted'
         hdr=dict(auth,**{'X-Mi-Revision':str(a['revision']),'X-Mi-Content-SHA256':rh,'Content-Type':'video/mp4'})
         assert req(rep,replacement,headers={k:v for k,v in hdr.items() if k!='Authorization'})[0]==401
-        assert req(owner_rep,replacement,cookie=ck,headers=hdr)[0]==403
+        assert req(owner_rep,replacement,headers=hdr)[0]==401
+        assert req(owner_rep,replacement,cookie=ck,headers=dict(hdr,Origin='https://evil.example'))[0]==403
+        assert req(owner_rep,replacement,cookie=ck,headers=dict(hdr,**{'X-Mi-Revision':str(a['revision']-1)}))[0]==409
+        assert req(owner_rep,replacement[:-1]+b'x',cookie=ck,headers=hdr)[0]==403
+        assert req('/api/videos/'+b['id']+'/replace-accepted',replacement,cookie=ck,headers=hdr)[0]==409
         assert req('/api/agent/videos/'+a['id']+'/upload/result',replacement,headers=hdr)[0]==409
         assert req(rep,replacement,headers=hdr)[0]==403
         with sqlite3.connect(env['MI_DB']) as c:
@@ -146,7 +150,26 @@ with tempfile.TemporaryDirectory() as t:
         assert json.loads(req(rep,replacement,headers=hdr)[1])['item']==a
         assert {x['id']:x for x in api('/api/videos')['items'] if x['id']!=a['id']}==before
         assert api('/api/items')==catalog
-        print('ACCEPTED REPLACEMENT PASS: exact job/revision/hash/size/expiry, no owner or worker bypass, stale/mismatched requests denied, concurrent idempotent replay, preserved prior files/source/provider/attempt and all unrelated jobs/catalog, durable restart')
+        print('ACCEPTED GRANTED REPLACEMENT PASS: exact job/revision/hash/size/expiry, worker cannot bypass grant, stale/mismatched requests denied, concurrent idempotent replay, preserved prior files/source/provider/attempt and all unrelated jobs/catalog, durable restart')
+        # The authenticated owner can explicitly select a replacement without creating a worker grant.
+        prior=a.copy();new_clip=MP4+b'owner selected current V4';new_hash=hashlib.sha256(new_clip).hexdigest()
+        owner_headers={'X-Mi-Revision':str(a['revision']),'X-Mi-Content-SHA256':new_hash,'Content-Type':'video/mp4'}
+        assert req(rep,new_clip,headers=dict(auth,**owner_headers))[0]==403
+        with concurrent.futures.ThreadPoolExecutor(2) as e:
+            owner_res=list(e.map(lambda _:req(owner_rep,new_clip,cookie=ck,headers=owner_headers),range(2)))
+        assert [x[0] for x in owner_res]==[200,200],owner_res
+        a=json.loads(owner_res[0][1])['item'];assert a==json.loads(owner_res[1][1])['item'] and a['revision']==prior['revision']+1
+        assert a['status']=='accepted' and a['currentResultVersion']==4 and a['attempt']==prior['attempt'] and a['results'][:-1]==prior['results'] and a['source']==prior['source'] and a['providerRef']==prior['providerRef']
+        assert req(owner_rep,new_clip,cookie=ck,headers=owner_headers)[0]==200
+        assert req(rep,replacement,headers=hdr)[0]==409  # consumed worker approval cannot replace new current owner choice
+        assert req(owner_rep,new_clip[:-1]+b'x',cookie=ck,headers=owner_headers)[0]==403
+        assert req('/api/videos/'+a['id']+'/file/result-4',cookie=ck)[1]==new_clip
+        assert req('/api/videos/'+a['id']+'/file/result-3',cookie=ck)[1]==replacement
+        for n in (1,2):assert req('/api/videos/'+a['id']+'/file/result-'+str(n),cookie=ck)[1]==MP4
+        assert req('/api/videos/'+a['id']+'/file/source',cookie=ck)[1]==MP4
+        assert {x['id']:x for x in api('/api/videos')['items'] if x['id']!=a['id']}==before and api('/api/items')==catalog
+        with sqlite3.connect(env['MI_DB']) as c:assert c.execute('SELECT 1 FROM mi_video_replace_grants WHERE digest=?',(new_hash,)).fetchone() is None
+        print('ACCEPTED OWNER REPLACEMENT PASS: authenticated explicit upload, CSRF/stale/hash/active-state denial, no grant issuance, exact idempotent replay, original and all prior versions downloadable, consumed older grant cannot supersede it')
         assert api('/api/videos')['worker']['enabled']
         api('/api/videos/revoke-worker',{})
         assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']
