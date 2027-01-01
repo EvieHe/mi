@@ -41,7 +41,7 @@ button,a,.image,.post-title{touch-action:manipulation}.card{position:relative}.c
    <button class="primary" id="videoSubmit" type="submit">上传并加入免费生成队列</button>
    <progress id="videoProgress" max="100" value="0" hidden></progress><p id="videoUploadStatus" role="status" aria-live="polite"></p>
   </form>
-  <div class="video-box"><h2>任务队列</h2><div id="videoList" aria-live="polite" class="video-list"></div></div>
+  <div class="video-box"><h2>任务队列</h2><p id="videoWorkerStatus" class="hint"></p><button id="videoRevoke" hidden type="button">撤销自动跟进授权</button><div id="videoList" aria-live="polite" class="video-list"></div></div>
  </div>
 </section>
 </main>
@@ -462,10 +462,11 @@ function videoCard(j){
 }
 async function loadVideos(){
  let seq=++videoLoadSeq;
- try{let r=await videoApi('/api/videos');if(seq!==videoLoadSeq)return;let list=$('#videoList');list.replaceChildren(...r.items.map(videoCard));if(!r.items.length)list.append(el('p','还没有视频任务。上传原片开始。','hint'))}
+ try{let r=await videoApi('/api/videos');if(seq!==videoLoadSeq)return;let list=$('#videoList');$('#videoWorkerStatus').textContent=r.worker?.enabled?'自动跟进已授权，有效至 '+new Date(r.worker.expires*1000).toLocaleDateString('zh-CN'):'自动跟进未授权';$('#videoRevoke').hidden=!r.worker?.enabled;list.replaceChildren(...r.items.map(videoCard));if(!r.items.length)list.append(el('p','还没有视频任务。上传原片开始。','hint'))}
  catch(e){if(seq===videoLoadSeq)$('#videoList').textContent=e.message}
 }
 $('#videoRefresh').onclick=loadVideos;
+$('#videoRevoke').onclick=async()=>{if(!confirm('撤销后 Agent 将停止自动读取和生成任务，不影响已有成品。确定撤销？'))return;try{await videoApi('/api/videos/revoke-worker',{});toast('已撤销');await loadVideos()}catch(e){toast(e.message)}};
 $('#videoTab').onclick=()=>switchWorkspace('videos');
 $('#videoNew').onsubmit=async e=>{
  e.preventDefault();let b=$('#videoSubmit'),p=$('#videoProgress'),msg=$('#videoUploadStatus'),file=$('#videoSource').files[0],ref=$('#videoReference').files[0];

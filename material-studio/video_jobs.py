@@ -1,5 +1,5 @@
 """Private, durable free-generation queue. No provider credentials or automatic billable calls."""
-import json, os, re, secrets, shutil, tempfile, time, uuid
+import hashlib, json, os, re, secrets, shutil, tempfile, time, uuid
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -12,8 +12,22 @@ class Conflict(ValueError): pass
 
 def init(c):
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
+    c.execute('CREATE TABLE IF NOT EXISTS mi_video_worker_tokens (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)')
 
 def now(): return int(time.time())
+def worker_authorized(h,db):
+    match=re.fullmatch(r'Bearer ([A-Za-z0-9_-]{43})',h.headers.get('Authorization',''))
+    if not match:return False
+    digest=hashlib.sha256(match[1].encode('ascii')).hexdigest()
+    with db() as c:
+        return bool(c.execute('SELECT 1 FROM mi_video_worker_tokens WHERE digest=? AND expires>? AND revoked=0',(digest,now())).fetchone())
+def worker_access(c):
+    row=c.execute('SELECT count(*),max(expires) FROM mi_video_worker_tokens WHERE expires>? AND revoked=0',(now(),)).fetchone()
+    return {'enabled':bool(row[0]),'expires':row[1]}
+def revoke_worker(c):
+    c.execute('UPDATE mi_video_worker_tokens SET revoked=1 WHERE revoked=0')
+    return {'ok':True}
+
 def all_jobs(c):
     return [json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_video_jobs ORDER BY rowid DESC')]
 def get(c,key):
@@ -45,8 +59,17 @@ def event(j,status,msg=''):
     j['history'].append({'at':now(),'status':status,'message':msg,'attempt':j['attempt']})
 def revision(j,d):
     if type(d.get('revision')) is not int or j['revision']!=d['revision']:raise Conflict('任务状态已变化，请刷新')
-def transition(c,j,d):
+def transition(c,j,d,agent=False):
     revision(j,d);a=d.get('action');s=j['status']
+    if agent and a not in ('claim','submitted','progress','block','resume','review','auto_retry','notify'):
+        raise Conflict('Agent 无权审批、取消或新增用户任务')
+    if a=='notify':
+        if not agent or s not in ('awaiting_review','accepted','blocked'):raise Conflict('当前状态不允许通知回执')
+        marker=f"{j['attempt']}:{'blocked' if s=='blocked' else 'result'}"
+        notices=j.setdefault('notices',[])
+        if marker not in notices:notices.append(marker)
+        return write(c,j)
+
     if a=='queue' and s=='draft' and j['source']:
         event(j,'queued')
     elif a=='claim' and s=='queued':
@@ -57,7 +80,9 @@ def transition(c,j,d):
         j['providerRef']=txt(d.get('providerRef',''),500,True)
         event(j,'generating',txt(d.get('message',''),2000))
     elif a=='progress' and s in ('submitting','generating'):
-        event(j,s,txt(d.get('message',''),2000,True))
+        message=txt(d.get('message',''),2000,True)
+        if j['message']==message:return j
+        event(j,s,message)
     elif a=='block' and s in ('submitting','generating'):
         j['blockedFrom']=s;event(j,'blocked',txt(d.get('message',''),2000,True))
     elif a=='resume' and s=='blocked':
@@ -165,28 +190,35 @@ def serve_file(h,db_path,j,key,download=False):
                 h.wfile.write(b);left-=len(b)
         except (BrokenPipeError,ConnectionResetError):pass
 
-def handle_get(h,db,db_path,path):
+def handle_get(h,db,db_path,path,agent=False):
     try:
         with db() as c:
-            if path=='/api/videos':return h.reply(200,{'items':all_jobs(c)})
+            if path=='/api/videos':return h.reply(200,{'items':all_jobs(c),**({} if agent else {'worker':worker_access(c)})})
             m=re.fullmatch(r'/api/videos/('+ID+r')/file/(source|reference|result-[1-9][0-9]*)',path)
             if m:return serve_file(h,db_path,get(c,m[1]),m[2],urlsplit(h.path).query=='download=1')
         return h.error(404,'not found')
     except KeyError:return h.error(404,'任务不存在')
 
-def handle_post(h,db,db_path,min_disk,path):
+def handle_post(h,db,db_path,min_disk,path,agent=False):
     try:
         m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
-        if m:return h.reply(200,{'item':upload(h,db,db_path,min_disk,m[1],m[2])})
+        if m:
+            if agent and m[2]!='result':return h.error(403,'Agent 仅能上传成品')
+            return h.reply(200,{'item':upload(h,db,db_path,min_disk,m[1],m[2])})
         d=h.payload(32*1024)
         if not isinstance(d,dict):raise ValueError('请求格式错误')
         with db() as c:
             c.execute('BEGIN IMMEDIATE')
-            if path=='/api/videos/create':j=create(c,d)
+            if path=='/api/videos/revoke-worker':
+                if agent:return h.error(403,'Agent 无权撤销授权')
+                return h.reply(200,revoke_worker(c))
+            if path=='/api/videos/create':
+                if agent:return h.error(403,'Agent 无权创建任务')
+                j=create(c,d)
             else:
                 m=re.fullmatch(r'/api/videos/('+ID+r')/transition',path)
                 if not m:return h.error(404,'not found')
-                j=transition(c,get(c,m[1]),d)
+                j=transition(c,get(c,m[1]),d,agent=agent)
             c.commit()
         return h.reply(200,{'item':j})
     except Conflict as e:return h.error(409,str(e))

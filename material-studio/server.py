@@ -488,6 +488,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html','/login','/account'):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
+        if path=='/api/agent/videos' or path.startswith('/api/agent/videos/'):
+            if not video_jobs.worker_authorized(self,db):return self.error(401,'视频执行授权无效或过期')
+            return video_jobs.handle_get(self,db,DB,path.replace('/api/agent/videos','/api/videos',1),agent=True)
         if path=='/api/videos' or path.startswith('/api/videos/'):
             if not self.require():return
             return video_jobs.handle_get(self,db,DB,path)
@@ -643,6 +646,9 @@ class Handler(BaseHTTPRequestHandler):
         except OSError:return self.error(507,'服务器空间不足')
     def do_POST(self):
         path=urlsplit(self.path).path
+        if path.startswith('/api/agent/videos/'):
+            if not video_jobs.worker_authorized(self,db):return self.error(401,'视频执行授权无效或过期')
+            return video_jobs.handle_post(self,db,DB,MIN_DISK_FREE,path.replace('/api/agent/videos','/api/videos',1),agent=True)
         if path.startswith('/api/agent/analytics/'):return self.analytics_write(path,True)
         if path.startswith('/api/analytics/'):return self.analytics_write(path)
         if path=='/api/agent/posts':return self.agent_post()
@@ -796,7 +802,7 @@ class Handler(BaseHTTPRequestHandler):
                     salt,verifier,_=c.execute('SELECT salt,verifier,must_change FROM mi_auth WHERE id=1').fetchone()
                     if not hmac.compare_digest(derive(old,salt),verifier):return self.error(401,'旧密码不正确')
                     s=secrets.token_bytes(24);c.execute('UPDATE mi_auth SET salt=?,verifier=?,must_change=0 WHERE id=1',(s,derive(new,s)))
-                    c.execute('DELETE FROM mi_sessions');c.execute('DELETE FROM mi_review_tokens');c.execute('DELETE FROM mi_analytics_tokens');ck=self.issue(c,bool(identity[0]))
+                    c.execute('DELETE FROM mi_sessions');c.execute('DELETE FROM mi_review_tokens');c.execute('DELETE FROM mi_analytics_tokens');video_jobs.revoke_worker(c);ck=self.issue(c,bool(identity[0]))
                 return self.reply(200,{'ok':True},ck)
         return self.error(404,'not found')
     def do_PUT(self):

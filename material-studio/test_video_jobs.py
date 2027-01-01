@@ -1,5 +1,5 @@
 """Offline queue & file test: no real provider/credits or production data."""
-import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, concurrent.futures
+import json, os, subprocess, sys, tempfile, time, urllib.request, urllib.error, concurrent.futures, sqlite3, secrets, hashlib
 from pathlib import Path
 ROOT=Path(__file__).parent
 BASE='http://127.0.0.1:18768'
@@ -69,5 +69,21 @@ with tempfile.TemporaryDirectory() as t:
         for n in (1,2):assert req('/api/videos/'+a['id']+'/file/result-'+str(n)+'?download=1',cookie=ck)[1]==MP4
         assert next(x for x in jobs if x['id']==b['id'])['status']=='submitting'
         assert req('/api/items',cookie=ck)[0]==200
+        token=secrets.token_urlsafe(32);digest=hashlib.sha256(token.encode()).hexdigest()
+        with sqlite3.connect(env['MI_DB']) as c:c.execute('INSERT INTO mi_video_worker_tokens VALUES(?,?,0)',(digest,int(time.time())+3600))
+        auth={'Authorization':'Bearer '+token}
+        assert req('/api/agent/videos')[0]==401 and req('/api/agent/videos',headers=auth)[0]==200
+        assert req('/api/items',headers=auth)[0]==401
+        assert req('/api/agent/videos/create',{'title':'forbidden'},headers=auth)[0]==403
+        resultpath='/api/agent/videos/'+a['id']+'/file/result-2'
+        assert req(resultpath,headers=auth)[1]==MP4
+        d=create('甲 未来');assert req('/api/agent/videos/'+d['id']+'/upload/source',MP4,headers=dict(auth,**{'X-Mi-Revision':str(d['revision'])}))[0]==403
+        assert req('/api/agent/videos/'+d['id']+'/transition',{'revision':d['revision'],'action':'cancel'},headers=auth)[0]==409
+        assert req('/api/agent/videos/'+a['id']+'/transition',{'revision':a['revision'],'action':'accept'},headers=auth)[0]==409
+        s,body,_=req('/api/agent/videos/'+a['id']+'/transition',{'revision':a['revision'],'action':'notify'},headers=auth);assert s==200 and '2:result' in json.loads(body)['item']['notices']
+        assert api('/api/videos')['worker']['enabled']
+        api('/api/videos/revoke-worker',{})
+        assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']
+        print('SCOPED WORKER PASS: private queue read, file download, notification receipt, denied owner actions and unrelated endpoints, immediate revocation')
         print('VIDEO QUEUE PASS: authentication, CSRF, upload, private Range download, atomic single claim, uncertain-submit block/resume, first and second attempt, bounded auto retry, saved versions, durable restart, existing catalog')
     finally:p.terminate();p.wait()
