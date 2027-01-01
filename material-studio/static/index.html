@@ -41,7 +41,7 @@ button,a,.image,.post-title{touch-action:manipulation}.card{position:relative}.c
    <button class="primary" id="videoSubmit" type="submit">上传并加入免费生成队列</button>
    <progress id="videoProgress" max="100" value="0" hidden></progress><p id="videoUploadStatus" role="status" aria-live="polite"></p>
   </form>
-  <div class="video-box"><h2>任务队列</h2><p id="videoWorkerStatus" class="hint"></p><button id="videoRevoke" hidden type="button">撤销自动跟进授权</button><div id="videoList" aria-live="polite" class="video-list"></div></div>
+  <div class="video-box"><h2>任务队列与成品</h2><details><summary>导入已有成片（不生成）</summary><label>成片标题<input id="videoImportTitle" maxlength="120" placeholder="已有视频的名称"></label><label>已有 MP4<input type="file" id="videoImportFile" accept="video/mp4,.mp4"></label><button id="videoImportExisting" type="button">导入已有成片</button><p id="videoImportStatus" role="status" class="hint"></p></details><p id="videoWorkerStatus" class="hint"></p><button id="videoRevoke" hidden type="button">撤销自动跟进授权</button><div id="videoList" aria-live="polite" class="video-list"></div></div>
  </div>
 </section>
 </main>
@@ -402,7 +402,7 @@ function analyticsToken(){
 }
 $('#analyticsTab').onclick=()=>switchWorkspace('analytics');$('#analyticsRefresh').onclick=loadAnalytics;$('#analyticsImport').onclick=analyticsImport;$('#analyticsToken').onclick=analyticsToken;$('#analyticsScope').onchange=loadAnalytics;$('#analyticsSort').onchange=renderAnalytics;$('#analyticsSearch').oninput=renderAnalytics;
 
-const videoLabels={draft:'未完成上传',queued:'等待生成',submitting:'提交确认中',generating:'正在生成',blocked:'需要处理',awaiting_review:'待你验收',accepted:'已验收',cancelled:'已停止'};
+const videoLabels={draft:'未完成上传',queued:'等待生成',submitting:'提交确认中',generating:'正在生成',blocked:'需要处理',awaiting_review:'待你验收',accepted:'已验收',imported:'已导入成品',cancelled:'已停止'};
 let videoLoadSeq=0,videoTimer=null;
 const videoPath=j=>'/api/videos/'+j.id;
 async function videoApi(path,data){
@@ -431,10 +431,10 @@ function videoPreview(j,key,label){
  let box=el('div'),b=el('button',label);b.type='button';b.onclick=()=>{if(box.querySelector('video')){box.querySelector('video').remove();b.textContent=label;return}let v=el('video');v.controls=true;v.preload='metadata';v.playsInline=true;v.src=videoPath(j)+'/file/'+key;box.append(v);b.textContent='收起预览'};box.append(b);return box
 }
 function videoCard(j){
- let card=el('article',undefined,'video-card'),head=el('div',undefined,'video-head'),title=el('strong',j.title),state=el('span',videoLabels[j.status]||j.status,'video-pill');head.append(title,state);card.append(head,el('small','任务 '+j.id+' · 第'+j.attempt+'次尝试 · '+new Date(j.updated*1000).toLocaleString('zh-CN')));if(j.message)card.append(el('p',j.message,'video-note'));if(j.feedback)card.append(el('p','本轮调整：'+j.feedback,'hint'));
- let details=el('details');details.append(el('summary','生成要求'),el('p',j.prompt,'video-note'));card.append(details);
+ let card=el('article',undefined,'video-card'),head=el('div',undefined,'video-head'),title=el('strong',j.title),state=el('span',videoLabels[j.status]||j.status,'video-pill');head.append(title,state);card.append(head,el('small',(j.status==='imported'?'已有成片 · ':'任务 '+j.id+' · 第'+j.attempt+'次尝试 · ')+new Date(j.updated*1000).toLocaleString('zh-CN')));if(j.message)card.append(el('p',j.message,'video-note'));if(j.feedback)card.append(el('p','本轮调整：'+j.feedback,'hint'));
+ if(j.status!=='imported'){let details=el('details');details.append(el('summary','生成要求'),el('p',j.prompt,'video-note'));card.append(details)}
  let files=el('div',undefined,'video-files');if(j.source)files.append(videoLink(j,'source','下载原片'),videoPreview(j,'source','预览原片'));if(j.reference)files.append(videoLink(j,'reference','下载参考图'));card.append(files);
- for(let r of j.results){let row=el('div',undefined,'video-result');row.append(el('strong','第'+r.attempt+'版成品'),videoLink(j,'result-'+r.attempt,'下载 MP4'),videoPreview(j,'result-'+r.attempt,'预览成品'));card.append(row)}
+ for(let r of j.results){let row=el('div',undefined,'video-result');row.append(el('strong',j.status==='imported'?'原始成片':'第'+r.attempt+'版成品'),videoLink(j,'result-'+r.attempt,'下载 MP4'),videoPreview(j,'result-'+r.attempt,'预览成品'));card.append(row)}
  const btn=(parent,label,action,extra={},cls='')=>{let b=el('button',label,cls);b.type='button';b.onclick=async()=>{b.disabled=true;await videoTransition(j,action,extra);b.disabled=false};parent.append(b);return b};
  let actions=el('div',undefined,'video-actions');card.append(actions);
  const uploadInput=(parent,kind,label)=>{let l=el('label',label),inp=el('input');inp.type='file';inp.accept=kind==='reference'?'image/jpeg,image/png':kind==='result'?'video/mp4,.mp4':'video/mp4,video/quicktime,.mp4,.mov';l.append(inp);let b=el('button','上传'+label),msg=el('small');b.type='button';b.onclick=async()=>{b.disabled=true;try{await videoUpload(j,kind,inp.files[0],p=>msg.textContent='已上传 '+p+'%');await loadVideos()}catch(e){msg.textContent=e.message;b.disabled=false;await loadVideos()}};parent.append(l,b,msg)};
@@ -460,6 +460,16 @@ function videoCard(j){
  }
  return card
 }
+$('#videoImportExisting').onclick=async()=>{
+ let title=$('#videoImportTitle').value.trim(),file=$('#videoImportFile').files[0],btn=$('#videoImportExisting'),msg=$('#videoImportStatus');
+ if(!title||!file||file.size>80*1024*1024){msg.textContent='请填写标题并选择不超过80MB的MP4';return}
+ btn.disabled=true;
+ try{
+   let xhr=new XMLHttpRequest();xhr.open('POST','/api/videos/import-existing');xhr.setRequestHeader('X-Mi-Request','1');xhr.setRequestHeader('Content-Type','video/mp4');xhr.setRequestHeader('X-Mi-Title',encodeURIComponent(title));
+   await new Promise((resolve,reject)=>{xhr.upload.onprogress=e=>{if(e.lengthComputable)msg.textContent='已上传 '+Math.floor(100*e.loaded/e.total)+'%'};xhr.onload=()=>{try{let r=JSON.parse(xhr.responseText);if(xhr.status!==200)throw Error(r.error||'导入失败');resolve(r.item)}catch(e){reject(e)}};xhr.onerror=()=>reject(Error('网络中断，请刷新查看是否已导入'));xhr.send(file)});
+   msg.textContent='成片已导入，可直接预览下载，未加入生成队列';$('#videoImportTitle').value='';$('#videoImportFile').value='';await loadVideos()
+ }catch(e){msg.textContent=e.message;await loadVideos()}finally{btn.disabled=false}
+};
 async function loadVideos(){
  let seq=++videoLoadSeq;
  try{let r=await videoApi('/api/videos');if(seq!==videoLoadSeq)return;let list=$('#videoList');$('#videoWorkerStatus').textContent=r.worker?.enabled?'自动跟进已授权，有效至 '+new Date(r.worker.expires*1000).toLocaleDateString('zh-CN'):'自动跟进未授权';$('#videoRevoke').hidden=!r.worker?.enabled;list.replaceChildren(...r.items.map(videoCard));if(!r.items.length)list.append(el('p','还没有视频任务。上传原片开始。','hint'))}

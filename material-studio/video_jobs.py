@@ -1,7 +1,7 @@
 """Private, durable free-generation queue. No provider credentials or automatic billable calls."""
 import hashlib, json, os, re, secrets, shutil, tempfile, time, uuid
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import urlsplit, unquote
 
 MAX_UPLOAD = 80*1024*1024
 VIDEO_QUOTA = 3*1024**3
@@ -13,6 +13,7 @@ class Conflict(ValueError): pass
 def init(c):
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
     c.execute('CREATE TABLE IF NOT EXISTS mi_video_worker_tokens (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, revoked INTEGER NOT NULL DEFAULT 0)')
+    c.execute('CREATE TABLE IF NOT EXISTS mi_video_import_grants (digest TEXT PRIMARY KEY, expires INTEGER NOT NULL, job_id TEXT)')
 
 def now(): return int(time.time())
 def worker_authorized(h,db):
@@ -157,6 +158,58 @@ def upload(h,db,db_path,min_disk,key,kind):
         if tmp:tmp.unlink(missing_ok=True)
         if final:final.unlink(missing_ok=True)
 
+def import_existing(h,db,db_path,min_disk,agent=False):
+    """Save an existing MP4 directly as a private result, never as a generation job.
+    Workers require a one-file, expiring grant registered out of band by the owner/deployer."""
+    title=txt(unquote(h.headers.get('X-Mi-Title',''),errors='strict'),120,True)
+    n=int(h.headers.get('Content-Length','0'))
+    if not 12<=n<=MAX_UPLOAD:raise ValueError('成品必须为不超过80MB的MP4')
+    digest=h.headers.get('X-Mi-Content-SHA256','')
+    if agent:
+        if not re.fullmatch(r'[a-f0-9]{64}',digest):raise PermissionError('缺少单文件导入授权')
+        with db() as c:
+            grant=c.execute('SELECT expires,job_id FROM mi_video_import_grants WHERE digest=?',(digest,)).fetchone()
+            if not grant or grant[0]<=now() or grant[1]:raise PermissionError('单文件导入授权已使用或无效')
+    root=file_dir(db_path);root.mkdir(parents=True,exist_ok=True)
+    if sum(p.stat().st_size for p in root.iterdir() if p.is_file())+n>VIDEO_QUOTA or shutil.disk_usage(root).free-n<min_disk:raise OSError('视频空间不足')
+    final=None;tmp=None
+    try:
+        filehash=hashlib.sha256()
+        with tempfile.NamedTemporaryFile(dir=root,delete=False) as out:
+            tmp=Path(out.name);head=h.rfile.read(min(n,32));mime,ext=mime_of('result',head)
+            out.write(head);filehash.update(head);left=n-len(head)
+            while left:
+                data=h.rfile.read(min(left,1024*1024))
+                if not data:raise ValueError('上传不完整')
+                out.write(data);filehash.update(data);left-=len(data)
+            out.flush();os.fsync(out.fileno())
+        actual=filehash.hexdigest()
+        if agent and actual!=digest:raise PermissionError('成品与单文件授权不匹配')
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if agent:
+                grant=c.execute('SELECT expires,job_id FROM mi_video_import_grants WHERE digest=?',(actual,)).fetchone()
+                if not grant or grant[0]<=now() or grant[1]:raise PermissionError('单文件导入授权已使用或无效')
+            jobs=all_jobs(c)
+            prior=next((j for j in jobs if j['status']=='imported' and j.get('importDigest')==actual),None)
+            if prior:
+                if agent:c.execute('UPDATE mi_video_import_grants SET job_id=? WHERE digest=?',(prior['id'],actual))
+                c.commit();return prior
+            if len(jobs)>=500:raise ValueError('视频条数已达上限')
+            if sum(p.stat().st_size for p in root.iterdir() if p.is_file())>VIDEO_QUOTA:raise OSError('视频空间不足')
+            key=uuid.uuid4().hex;filename=key+'-result-'+secrets.token_hex(12)+'.'+ext;final=root/filename
+            os.replace(tmp,final);tmp=None
+            j={'id':key,'revision':0,'title':title,'prompt':'','seconds':0,
+               'status':'imported','source':None,'reference':None,'results':[{'file':filename,'mime':mime,'bytes':n,'at':now(),'attempt':1}],
+               'attempt':0,'providerRef':'','feedback':'','message':'已有成片，原文件导入；未加入生成队列。','created':now(),'updated':now(),'quality':None,
+               'history':[],'importDigest':actual}
+            event(j,'imported',j['message']);ans=write(c,j,True)
+            if agent:c.execute('UPDATE mi_video_import_grants SET job_id=? WHERE digest=?',(key,actual))
+            c.commit();final=None;return ans
+    finally:
+        if tmp:tmp.unlink(missing_ok=True)
+        if final:final.unlink(missing_ok=True)
+
 def serve_file(h,db_path,j,key,download=False):
     if key in ('source','reference'):meta=j.get(key)
     elif re.fullmatch(r'result-[1-9][0-9]*',key):
@@ -201,6 +254,7 @@ def handle_get(h,db,db_path,path,agent=False):
 
 def handle_post(h,db,db_path,min_disk,path,agent=False):
     try:
+        if path=='/api/videos/import-existing':return h.reply(200,{'item':import_existing(h,db,db_path,min_disk,agent)})
         m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
         if m:
             if agent and m[2]!='result':return h.error(403,'Agent 仅能上传成品')
@@ -224,4 +278,5 @@ def handle_post(h,db,db_path,min_disk,path,agent=False):
     except Conflict as e:return h.error(409,str(e))
     except KeyError:return h.error(404,'任务不存在')
     except (ValueError,TypeError,UnicodeError) as e:return h.error(400,str(e))
+    except PermissionError as e:return h.error(403,str(e))
     except OSError:return h.error(507,'视频存储空间或上传异常')

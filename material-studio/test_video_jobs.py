@@ -81,6 +81,27 @@ with tempfile.TemporaryDirectory() as t:
         assert req('/api/agent/videos/'+d['id']+'/transition',{'revision':d['revision'],'action':'cancel'},headers=auth)[0]==409
         assert req('/api/agent/videos/'+a['id']+'/transition',{'revision':a['revision'],'action':'accept'},headers=auth)[0]==409
         s,body,_=req('/api/agent/videos/'+a['id']+'/transition',{'revision':a['revision'],'action':'notify'},headers=auth);assert s==200 and '2:result' in json.loads(body)['item']['notices']
+        # Imported finished files are distinct from jobs and never participate in generation.
+        owner_clip=MP4+b'owner finished'
+        h={'X-Mi-Title':'Existing%20film','Content-Type':'video/mp4'}
+        import_path='/api/videos/import-existing'
+        agent_import='/api/agent/videos/import-existing'
+        assert req(import_path,owner_clip,headers=h)[0]==401
+        imported=api(import_path,owner_clip,h)['item'];assert imported['status']=='imported' and imported['attempt']==0 and imported['source'] is None
+        assert api(import_path,owner_clip,h)['item']['id']==imported['id']
+        assert req('/api/videos/'+imported['id']+'/file/result-1?download=1',cookie=ck)[1]==owner_clip
+        tr(imported,'claim',want=409);tr(imported,'queue',want=409);tr(imported,'retry',want=409,message='not a job')
+        agent_clip=MP4+b'specific allowed finished file'
+        hd=hashlib.sha256(agent_clip).hexdigest();ah=dict(h,**auth,**{'X-Mi-Content-SHA256':hd})
+        assert req(agent_import,agent_clip,headers=ah)[0]==403
+        with sqlite3.connect(env['MI_DB']) as c:c.execute('INSERT INTO mi_video_import_grants VALUES(?,?,NULL)',(hd,int(time.time())+600))
+        assert req(agent_import,MP4+b'wrong',headers=ah)[0]==403
+        code,body,_=req(agent_import,agent_clip,headers=ah);assert code==200,(code,body)
+        received=json.loads(body)['item'];assert received['status']=='imported' and received['providerRef']=='' and received['attempt']==0
+        assert req('/api/agent/videos/'+received['id']+'/file/result-1',headers=auth)[1]==agent_clip
+        assert req('/api/videos/'+received['id']+'/file/result-1',cookie=ck)[1]==agent_clip
+        assert req(agent_import,agent_clip,headers=ah)[0]==403
+        assert next(x for x in api('/api/videos')['items'] if x['id']==b['id'])==b
         assert api('/api/videos')['worker']['enabled']
         api('/api/videos/revoke-worker',{})
         assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']
