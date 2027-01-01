@@ -1,0 +1,195 @@
+"""Private, durable free-generation queue. No provider credentials or automatic billable calls."""
+import json, os, re, secrets, shutil, tempfile, time, uuid
+from pathlib import Path
+from urllib.parse import urlsplit
+
+MAX_UPLOAD = 80*1024*1024
+VIDEO_QUOTA = 3*1024**3
+ACTIVE = {'submitting','generating','blocked'}
+ID = r'[a-f0-9]{32}'
+DEFAULT_PROMPT = '仅替换原片主角为同一只真实浅奶橘炸毛幼猫芒果，保留原片构图、背景、动作、节奏及自然随手拍质感。头大身小、圆润、粉鼻、奶油白圆嘴套、大眼、短圆猫爪、全程自然炸毛，露出两耳；不出现人体、人手或套人脸。只用用户提供的原片音轨，画面与声音同步。'
+class Conflict(ValueError): pass
+
+def init(c):
+    c.execute('CREATE TABLE IF NOT EXISTS mi_video_jobs (id TEXT PRIMARY KEY, payload TEXT NOT NULL, updated INTEGER NOT NULL)')
+
+def now(): return int(time.time())
+def all_jobs(c):
+    return [json.loads(r[0]) for r in c.execute('SELECT payload FROM mi_video_jobs ORDER BY rowid DESC')]
+def get(c,key):
+    row=c.execute('SELECT payload FROM mi_video_jobs WHERE id=?',(key,)).fetchone()
+    if not row: raise KeyError('视频任务不存在')
+    return json.loads(row[0])
+def write(c,j,new=False):
+    j['updated']=now()
+    if not new:j['revision']+=1
+    payload=json.dumps(j,ensure_ascii=False)
+    if new:c.execute('INSERT INTO mi_video_jobs VALUES(?,?,?)',(j['id'],payload,j['updated']))
+    else:c.execute('UPDATE mi_video_jobs SET payload=?,updated=? WHERE id=?',(payload,j['updated'],j['id']))
+    return j
+def txt(v,n,required=False):
+    if not isinstance(v,str) or len(v)>n or (required and not v.strip()):raise ValueError('请填写有效内容')
+    return v.strip()
+def create(c,d):
+    if len(all_jobs(c))>=500:raise ValueError('任务数已达上限')
+    seconds=d.get('seconds',0)
+    if type(seconds) is not int or not 0<=seconds<=15 or seconds in (1,2,3):raise ValueError('选择自动或4–15秒')
+    j={'id':uuid.uuid4().hex,'revision':0,'title':txt(d.get('title',''),120,True),
+       'prompt':txt(d.get('prompt',''),12000) or DEFAULT_PROMPT,'seconds':seconds,
+       'status':'draft','source':None,'reference':None,'results':[],'attempt':0,'providerRef':'',
+       'feedback':'','message':'','created':now(),'updated':now(),'quality':None,
+       'history':[]}
+    return write(c,j,True)
+def event(j,status,msg=''):
+    j['status']=status;j['message']=msg
+    j['history'].append({'at':now(),'status':status,'message':msg,'attempt':j['attempt']})
+def revision(j,d):
+    if type(d.get('revision')) is not int or j['revision']!=d['revision']:raise Conflict('任务状态已变化，请刷新')
+def transition(c,j,d):
+    revision(j,d);a=d.get('action');s=j['status']
+    if a=='queue' and s=='draft' and j['source']:
+        event(j,'queued')
+    elif a=='claim' and s=='queued':
+        if any(x['id']!=j['id'] and x['status'] in ACTIVE for x in all_jobs(c)):raise Conflict('已经有其他生成任务在途，请先处理')
+        j['attempt']+=1;j['providerRef']='';j['quality']=None
+        event(j,'submitting','唯一标识 MI-'+j['id']+'-A'+str(j['attempt'])+'；先核对即梦历史，再提交')
+    elif a=='submitted' and s=='submitting':
+        j['providerRef']=txt(d.get('providerRef',''),500,True)
+        event(j,'generating',txt(d.get('message',''),2000))
+    elif a=='progress' and s in ('submitting','generating'):
+        event(j,s,txt(d.get('message',''),2000,True))
+    elif a=='block' and s in ('submitting','generating'):
+        j['blockedFrom']=s;event(j,'blocked',txt(d.get('message',''),2000,True))
+    elif a=='resume' and s=='blocked':
+        if j.get('blockedFrom') not in ('submitting','generating'):raise Conflict('无法恢复，请人工核验')
+        event(j,j.pop('blockedFrom'),'恢复原尝试，禁止重复提交')
+    elif a=='review' and s=='generating' and j['results'] and j['results'][-1]['attempt']==j['attempt']:
+        q=d.get('quality')
+        if q not in ('pass','needs_changes'):raise ValueError('请选择验收结论')
+        j['quality']=q;event(j,'awaiting_review',txt(d.get('message',''),4000,True))
+    elif a=='accept' and s=='awaiting_review':
+        event(j,'accepted','用户确认满意')
+    elif a=='retry' and s=='awaiting_review':
+        j['feedback']=txt(d.get('message',''),4000,True)
+        event(j,'queued','按反馈重新免费生成，历史成品保留')
+    elif a=='auto_retry' and s=='awaiting_review' and j['quality']=='needs_changes' and j['attempt']<2:
+        j['feedback']=txt(d.get('message',''),4000,True);event(j,'queued','仅一次免费质量重试')
+    elif a=='cancel' and s in ('draft','queued'):
+        event(j,'cancelled','未提交的任务已停止')
+    else:raise Conflict('当前状态不允许此操作')
+    return write(c,j)
+
+def file_dir(db_path):return Path(db_path).parent/'video-files'
+def mime_of(kind,header):
+    if kind=='reference':
+        if header.startswith(b'\xff\xd8\xff'):return 'image/jpeg','jpg'
+        if header.startswith(b'\x89PNG\r\n\x1a\n'):return 'image/png','png'
+        raise ValueError('参考图必须为 JPG 或 PNG')
+    if len(header)<12 or header[4:8]!=b'ftyp':raise ValueError('请选择 MP4 或 MOV 视频')
+    if kind=='result' and header[8:12]==b'qt  ':raise ValueError('成品必须为 MP4')
+    return ('video/quicktime','mov') if header[8:12]==b'qt  ' else ('video/mp4','mp4')
+
+def allowed_upload(j,kind):
+    if kind in ('source','reference'):return j['status']=='draft' and not j[kind]
+    return j['status']=='generating' and not any(x['attempt']==j['attempt'] for x in j['results'])
+
+def upload(h,db,db_path,min_disk,key,kind):
+    """Stage bytes, validate, then commit metadata under a CAS and rename. No external URL fetch."""
+    n=int(h.headers.get('Content-Length','0'))
+    cap=8*1024*1024 if kind=='reference' else MAX_UPLOAD
+    if not 12<=n<=cap:raise ValueError('文件大小无效（视频最多80MB，参考图8MB）')
+    rev=int(h.headers.get('X-Mi-Revision','-1'))
+    root=file_dir(db_path);root.mkdir(parents=True,exist_ok=True)
+    with db() as c:
+        j=get(c,key);revision(j,{'revision':rev})
+        if not allowed_upload(j,kind):raise Conflict('任务状态不允许上传')
+    used=sum(p.stat().st_size for p in root.iterdir() if p.is_file())
+    if used+n>VIDEO_QUOTA or shutil.disk_usage(root).free-n<min_disk:raise OSError('视频空间不足')
+    final=None;tmp=None
+    try:
+        with tempfile.NamedTemporaryFile(dir=root,delete=False) as out:
+            tmp=Path(out.name);head=h.rfile.read(min(n,32))
+            mime,ext=mime_of(kind,head);out.write(head);left=n-len(head)
+            while left:
+                data=h.rfile.read(min(left,1024*1024))
+                if not data:raise ValueError('上传不完整')
+                out.write(data);left-=len(data)
+            out.flush();os.fsync(out.fileno())
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE');j=get(c,key);revision(j,{'revision':rev})
+            if not allowed_upload(j,kind):raise Conflict('任务状态不允许上传')
+            # Recheck quota after upload to catch races. Account for this staged blob once.
+            if sum(p.stat().st_size for p in root.iterdir() if p.is_file())>VIDEO_QUOTA:raise OSError('视频空间不足')
+            filename=key+'-'+kind+'-'+secrets.token_hex(12)+'.'+ext;final=root/filename
+            os.replace(tmp,final);tmp=None
+            meta={'file':filename,'mime':mime,'bytes':n,'at':now()}
+            if kind=='result':
+                meta['attempt']=j['attempt'];j['results'].append(meta)
+            else:j[kind]=meta
+            ans=write(c,j);c.commit();final=None
+            return ans
+    finally:
+        if tmp:tmp.unlink(missing_ok=True)
+        if final:final.unlink(missing_ok=True)
+
+def serve_file(h,db_path,j,key,download=False):
+    if key in ('source','reference'):meta=j.get(key)
+    elif re.fullmatch(r'result-[1-9][0-9]*',key):
+        attempt=int(key.split('-')[1]);meta=next((m for m in j['results'] if m['attempt']==attempt),None)
+    else:meta=None
+    if not meta:return h.error(404,'文件不存在')
+    root=file_dir(db_path).resolve();p=(root/meta['file']).resolve()
+    if p.parent!=root or not p.is_file():return h.error(404,'文件不存在')
+    size=p.stat().st_size;start,end=0,size-1;status=200
+    rang=h.headers.get('Range')
+    if rang:
+        match=re.fullmatch(r'bytes=(\d*)-(\d*)',rang)
+        if match and (match[1] or match[2]):
+            if match[1]:start=int(match[1]);end=min(end,int(match[2])) if match[2] else end
+            else:start=max(0,size-int(match[2]))
+        else:start=size
+        if start>=size or end<start:
+            h.send_response(416);h.send_header('Content-Range',f'bytes */{size}');h.send_header('Content-Length','0');h.end_headers();return
+        status=206
+    h.send_response(status);h.send_header('Content-Type',meta['mime']);h.send_header('Content-Length',str(end-start+1))
+    h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control','private, no-store');h.send_header('X-Content-Type-Options','nosniff')
+    if status==206:h.send_header('Content-Range',f'bytes {start}-{end}/{size}')
+    if download:h.send_header('Content-Disposition','attachment; filename="'+key+ p.suffix+'"')
+    h.end_headers()
+    with p.open('rb') as f:
+        f.seek(start);left=end-start+1
+        try:
+            while left:
+                b=f.read(min(left,1024*1024))
+                if not b:break
+                h.wfile.write(b);left-=len(b)
+        except (BrokenPipeError,ConnectionResetError):pass
+
+def handle_get(h,db,db_path,path):
+    try:
+        with db() as c:
+            if path=='/api/videos':return h.reply(200,{'items':all_jobs(c)})
+            m=re.fullmatch(r'/api/videos/('+ID+r')/file/(source|reference|result-[1-9][0-9]*)',path)
+            if m:return serve_file(h,db_path,get(c,m[1]),m[2],urlsplit(h.path).query=='download=1')
+        return h.error(404,'not found')
+    except KeyError:return h.error(404,'任务不存在')
+
+def handle_post(h,db,db_path,min_disk,path):
+    try:
+        m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
+        if m:return h.reply(200,{'item':upload(h,db,db_path,min_disk,m[1],m[2])})
+        d=h.payload(32*1024)
+        if not isinstance(d,dict):raise ValueError('请求格式错误')
+        with db() as c:
+            c.execute('BEGIN IMMEDIATE')
+            if path=='/api/videos/create':j=create(c,d)
+            else:
+                m=re.fullmatch(r'/api/videos/('+ID+r')/transition',path)
+                if not m:return h.error(404,'not found')
+                j=transition(c,get(c,m[1]),d)
+            c.commit()
+        return h.reply(200,{'item':j})
+    except Conflict as e:return h.error(409,str(e))
+    except KeyError:return h.error(404,'任务不存在')
+    except (ValueError,TypeError,UnicodeError) as e:return h.error(400,str(e))
+    except OSError:return h.error(507,'视频存储空间或上传异常')

@@ -5,6 +5,7 @@ from urllib.parse import urlsplit, unquote, quote, parse_qs
 import hashlib, hmac, json, mimetypes, os, secrets, sqlite3, threading, time, base64, re, shutil, tempfile, zipfile, uuid, io, sys
 from collections import defaultdict, deque
 import analytics
+import video_jobs
 ROOT=Path(__file__).resolve().parent
 STATIC=ROOT/'static'
 if (ROOT/'thumb-vendor').is_dir():sys.path.insert(0,str(ROOT/'thumb-vendor'))
@@ -59,6 +60,7 @@ def init():
             salt=secrets.token_bytes(24)
             c.execute('INSERT INTO mi_auth VALUES (1,?,?,?)',(salt,derive(p,salt),int(len(p)<MIN)))
         analytics.init(c)
+        video_jobs.init(c)
         sync_adopted_materials(c)
 
 INDEX_LOCK=threading.Lock()
@@ -322,7 +324,7 @@ class Handler(BaseHTTPRequestHandler):
     def send(self,code,body,mime='application/json; charset=utf-8',cookie=None):
         self.send_response(code);self.send_header('Content-Type',mime);self.send_header('Content-Length',len(body));self.send_header('Cache-Control','no-store')
         self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer')
-        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
+        self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
         if cookie: self.send_header('Set-Cookie',cookie)
         self.end_headers();self.wfile.write(body)
     def reply(self,code,data,cookie=None): return self.send(code,json.dumps(data,ensure_ascii=False).encode(),cookie=cookie)
@@ -486,6 +488,9 @@ class Handler(BaseHTTPRequestHandler):
         if path in ('/','/index.html','/login','/account'):
             i=self.identity()
             return self.file('index.html' if path in ('/','/index.html') and i and not i[1] else 'login.html')
+        if path=='/api/videos' or path.startswith('/api/videos/'):
+            if not self.require():return
+            return video_jobs.handle_get(self,db,DB,path)
         if path.startswith('/api/agent/analytics/'):return self.analytics_get(path,True)
         if path.startswith('/api/analytics/'):return self.analytics_get(path)
         if path.startswith('/api/agent/'):
@@ -643,6 +648,9 @@ class Handler(BaseHTTPRequestHandler):
         if path=='/api/agent/posts':return self.agent_post()
         if path in ('/api/agent/reviews','/api/agent/reviews/images','/api/agent/reviews/options'):return self.agent_review(path)
         if not self.same_origin():return self.error(403,'请求来源不正确')
+        if path.startswith('/api/videos/'):
+            if not self.require():return
+            return video_jobs.handle_post(self,db,DB,MIN_DISK_FREE,path)
         if path=='/api/images':
             if not self.require():return
             try:
@@ -819,6 +827,3 @@ class Handler(BaseHTTPRequestHandler):
 if __name__=='__main__':
     init()
     ThreadingHTTPServer((os.getenv('BIND','127.0.0.1'),PORT),Handler).serve_forever()
-
-
-

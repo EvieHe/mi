@@ -1,0 +1,41 @@
+"""Browser acceptance using a real silent test MP4; no actual Jimeng generation."""
+import base64, os, shutil, subprocess, sys, tempfile, time, urllib.request
+from pathlib import Path
+from playwright.sync_api import sync_playwright, expect
+ROOT=Path(__file__).parent
+VIDEO=base64.b64decode("AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAOxbW9vdgAAAGxtdmhkAAAAAAAAAAAAAAAAAAAD6AAAA+gAAQAAAQAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAgAAAtx0cmFrAAAAXHRraGQAAAADAAAAAAAAAAAAAAABAAAAAAAAA+gAAAAAAAAAAAAAAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAABAAAAAAAAAAAAAAAAAABAAAAAAEAAAABgAAAAAAAkZWR0cwAAABxlbHN0AAAAAAAAAAEAAAPoAAAIAAABAAAAAAJUbWRpYQAAACBtZGhkAAAAAAAAAAAAAAAAAAAoAAAAKABVxAAAAAAALWhkbHIAAAAAAAAAAHZpZGUAAAAAAAAAAAAAAABWaWRlb0hhbmRsZXIAAAAB/21pbmYAAAAUdm1oZAAAAAEAAAAAAAAAAAAAACRkaW5mAAAAHGRyZWYAAAAAAAAAAQAAAAx1cmwgAAAAAQAAAb9zdGJsAAAAv3N0c2QAAAAAAAAAAQAAAK9hdmMxAAAAAAAAAAEAAAAAAAAAAAAAAAAAAAAAAEAAYABIAAAASAAAAAAAAAABFUxhdmM2MS4xOS4xMDEgbGlieDI2NAAAAAAAAAAAAAAAGP//AAAANWF2Y0MBZAAK/+EAGGdkAAqs2UQ2wEQAAAMABAAAAwBQPEiWWAEABmjr48siwP34+AAAAAAQcGFzcAAAAAEAAAABAAAAFGJ0cnQAAAAAAAAbKAAAAAAAAAAYc3R0cwAAAAAAAAABAAAACgAABAAAAAAUc3RzcwAAAAAAAAABAAAAAQAAAGBjdHRzAAAAAAAAAAoAAAABAAAIAAAAAAEAABQAAAAAAQAACAAAAAABAAAAAAAAAAEAAAQAAAAAAQAAFAAAAAABAAAIAAAAAAEAAAAAAAAAAQAABAAAAAABAAAIAAAAABxzdHNjAAAAAAAAAAEAAAABAAAACgAAAAEAAAA8c3RzegAAAAAAAAAAAAAACgAAAuIAAAAPAAAADAAAAAwAAAAMAAAAFQAAAA4AAAAMAAAADAAAABUAAAAUc3RjbwAAAAAAAAABAAAD4QAAAGF1ZHRhAAAAWW1ldGEAAAAAAAAAIWhkbHIAAAAAAAAAAG1kaXJhcHBsAAAAAAAAAAAAAAAALGlsc3QAAAAkqXRvbwAAABxkYXRhAAAAAQAAAABMYXZmNjEuNy4xMDMAAAAIZnJlZQAAA21tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE2NCByMzEwOCAzMWUxOWY5IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlsZWZ0IDIwMDMtMjAyMyAtIGh0dHA6Ly93d3cudmlkZW9sYW4ub3JnL3gyNjQuaHRtbCAtIG9wdGlvbnM6IGNhYmFjPTEgcmVmPTMgZGVibG9jaz0xOjA6MCBhbmFseXNlPTB4MzoweDExMyBtZT1oZXggc3VibWU9NyBwc3k9MSBwc3lfcmQ9MS4wMDowLjAwIG1peGVkX3JlZj0xIG1lX3JhbmdlPTE2IGNocm9tYV9tZT0xIHRyZWxsaXM9MSA4eDhkY3Q9MSBjcW09MCBkZWFkem9uZT0yMSwxMSBmYXN0X3Bza2lwPTEgY2hyb21hX3FwX29mZnNldD0tMiB0aHJlYWRzPTMgbG9va2FoZWFkX3RocmVhZHM9MSBzbGljZWRfdGhyZWFkcz0wIG5yPTAgZGVjaW1hdGU9MSBpbnRlcmxhY2VkPTAgYmx1cmF5X2NvbXBhdD0wIGNvbnN0cmFpbmVkX2ludHJhPTAgYmZyYW1lcz0zIGJfcHlyYW1pZD0yIGJfYWRhcHQ9MSBiX2JpYXM9MCBkaXJlY3Q9MSB3ZWlnaHRiPTEgb3Blbl9nb3A9MCB3ZWlnaHRwPTIga2V5aW50PTI1MCBrZXlpbnRfbWluPTEwIHNjZW5lY3V0PTQwIGludHJhX3JlZnJlc2g9MCByY19sb29rYWhlYWQ9NDAgcmM9Y3JmIG1idHJlZT0xIGNyZj0yMy4wIHFjb21wPTAuNjAgcXBtaW49MCBxcG1heD02OSBxcHN0ZXA9NCBpcF9yYXRpbz0xLjQwIGFxPTE6MS4wMACAAAAALGWIhAAR//7n4/wKabWrE4uNUAq6ptdyoujXHtijNqS8fduEPbEXDp99ZCmBAAAAC0GaJGxBD/6qVR5QAAAACEGeQniHfwI3AAAACAGeYXRDfwLuAAAACAGeY2pDfwLvAAAAEUGaaEmoQWiZTAh3//6pllpBAAAACkGehkURLDv/AjcAAAAIAZ6ldEN/Au8AAAAIAZ6nakN/Au4AAAARQZqpSahBbJlMCG///qeEqYA=")
+URL='http://127.0.0.1:18769'
+with tempfile.TemporaryDirectory() as d:
+ p=subprocess.Popen([sys.executable,str(ROOT/'server.py')],env=dict(os.environ,MI_MIN_DISK_FREE='0',MI_DB=d+'/db.sqlite',MI_PASSWORD='test-private-password',PORT='18769',MI_ORIGIN=URL),stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+ try:
+  for _ in range(60):
+   try:urllib.request.urlopen(URL+'/healthz');break
+   except OSError:time.sleep(.1)
+  with sync_playwright() as pw:
+   browser=pw.chromium.launch(executable_path=shutil.which('google-chrome') or shutil.which('chromium'),args=['--no-sandbox'])
+   page=browser.new_page(viewport={'width':390,'height':844},is_mobile=True,has_touch=True,accept_downloads=True)
+   page.goto(URL);page.locator('#password').fill('test-private-password');page.locator('#login button').click()
+   page.locator('#videoTab').click();expect(page.locator('#videosPane')).to_be_visible();expect(page.locator('#materialsPane')).to_be_hidden()
+   page.locator('#videoTitle').fill('视频回归验收')
+   page.locator('#videoSource').set_input_files({'name':'sample.mp4','mimeType':'video/mp4','buffer':VIDEO})
+   page.locator('#videoSubmit').click()
+   card=page.locator('.video-card').filter(has_text='视频回归验收');expect(card).to_contain_text('等待生成')
+   page.reload();expect(page.locator('#videosPane')).to_be_visible();expect(card).to_contain_text('等待生成')
+   card.locator('.video-worker summary').first.click();card.get_by_role('button',name='领取唯一生成任务').click();expect(card).to_contain_text('提交确认中')
+   card.locator('.video-worker summary').first.click();card.get_by_placeholder('真实即梦回执 / 已确认存在的唯一任务标记').fill('offline-fixture')
+   card.get_by_role('button',name='确认即梦已提交').click();expect(card).to_contain_text('正在生成')
+   card.locator('.video-worker summary').first.click()
+   card.locator('.video-worker input[type=file]').set_input_files({'name':'result.mp4','mimeType':'video/mp4','buffer':VIDEO})
+   card.get_by_role('button',name='上传带原声 MP4 成品').click();expect(card).to_contain_text('第1版成品')
+   card.locator('.video-worker summary').first.click()
+   card.get_by_placeholder('验收记录：首中尾、角色、卡点、音画和具体不足').fill('测试片，仅验证上传和下载')
+   card.get_by_role('button',name='验收通过，通知用户').click();expect(card).to_contain_text('待你验收')
+   with page.expect_download() as download:card.get_by_role('link',name='下载 MP4').click()
+   assert Path(download.value.path()).read_bytes()==VIDEO
+   card.get_by_role('button',name='满意，完成').click();expect(card).to_contain_text('已验收')
+   for width in (320,390,1280):
+    page.set_viewport_size({'width':width,'height':844});assert page.locator('#videosPane').evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
+   page.locator('#postsTab').click();expect(page.locator('#postsPane')).to_be_visible();expect(page.locator('#videosPane')).to_be_hidden()
+   browser.close()
+   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, mobile/desktop, existing tabs')
+ finally:p.terminate();p.wait()
