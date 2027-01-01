@@ -25,8 +25,9 @@ with tempfile.TemporaryDirectory() as d:
    card.locator('.video-worker summary').first.click();card.get_by_role('button',name='领取唯一生成任务').click();expect(card).to_contain_text('提交确认中')
    card.locator('.video-worker summary').first.click();card.get_by_placeholder('真实即梦回执 / 已确认存在的唯一任务标记').fill('offline-fixture')
    card.get_by_role('button',name='确认即梦已提交').click();expect(card).to_contain_text('正在生成')
-   j=page.request.get(URL+'/api/videos').json()['items'][0];assert j['creativeNotes']=='' and j['promptOrigin']=='none'
-   trace=page.request.post(URL+'/api/videos/'+j['id']+'/transition',headers={'Origin':URL,'X-Mi-Request':'1'},data={'revision':j['revision'],'action':'progress','message':'原创策划执行中','creativePlan':'标题候选：咪的祝福；字幕方案：按真实对白','actualPrompt':'实际使用的原创提示词','promptProviderRef':j['providerRef']});assert trace.ok,trace.text()
+   # Real same-origin browser fetch shares the test login cookie across Playwright versions.
+   j=page.evaluate("async()=>{const r=await fetch('/api/videos');if(!r.ok)throw Error('video list '+r.status);return (await r.json()).items[0]}");assert j['creativeNotes']=='' and j['promptOrigin']=='none'
+   trace=page.evaluate("""async j=>{const r=await fetch('/api/videos/'+j.id+'/transition',{method:'POST',headers:{'Content-Type':'application/json','X-Mi-Request':'1'},body:JSON.stringify({revision:j.revision,action:'progress',message:'原创策划执行中',creativePlan:'标题候选：咪的祝福；字幕方案：按真实对白',actualPrompt:'实际使用的原创提示词',promptProviderRef:j.providerRef})});return {status:r.status,body:await r.text()}}""",j);assert trace['status']==200,trace
    page.reload();expect(card).to_contain_text('原创策划执行中')
    card.locator('.video-worker summary').first.click()
    card.locator('.video-worker input[type=file]').set_input_files({'name':'result.mp4','mimeType':'video/mp4','buffer':VIDEO})
