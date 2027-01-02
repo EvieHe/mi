@@ -1,5 +1,6 @@
 """Private, durable free-generation queue. No provider credentials or automatic billable calls."""
-import hashlib, json, os, re, secrets, shutil, tempfile, time, uuid
+import hashlib, json, os, re, secrets, shutil, subprocess, tempfile, threading, time, uuid
+from collections import OrderedDict
 from pathlib import Path
 from urllib.parse import urlsplit, unquote
 
@@ -322,14 +323,134 @@ def replace_accepted(h,db,db_path,min_disk,key,agent=False):
         if tmp:tmp.unlink(missing_ok=True)
         if final:final.unlink(missing_ok=True)
 
-def serve_file(h,db_path,j,key,download=False):
+# Derived media is a private, disposable cache separate from immutable result files.
+# One CPU-bounded encoder prevents concurrent uploads/preview requests from starving the service.
+PREVIEW_CACHE_LIMIT = 256*1024**2
+PREVIEW_FILE_LIMIT = 16*1024**2
+PREVIEW_VERSION = 'h264-640-v1'
+_preview_cv = threading.Condition()
+_preview_pending = OrderedDict()
+_preview_active = None
+_preview_failures = {}
+_preview_started = False
+_preview_min_disk = 10*1024**3
+
+def video_file(db_path,j,key):
     if key in ('source','reference'):meta=j.get(key)
     elif re.fullmatch(r'result-[1-9][0-9]*',key):
         version=int(key.split('-')[1]);meta=next((m for m in j['results'] if result_version(m)==version),None)
     else:meta=None
-    if not meta:return h.error(404,'文件不存在')
+    if not meta:return None,None
     root=file_dir(db_path).resolve();p=(root/meta['file']).resolve()
-    if p.parent!=root or not p.is_file():return h.error(404,'文件不存在')
+    if p.parent!=root or not p.is_file():return None,None
+    return p,meta
+
+def preview_file(db_path,source):
+    stat=source.stat()
+    version=hashlib.sha256(f'{PREVIEW_VERSION}:{source.name}:{stat.st_size}:{stat.st_mtime_ns}'.encode()).hexdigest()
+    return Path(db_path).parent/'video-previews'/(version+'.mp4')
+
+def preview_encoder():
+    bundled=Path(__file__).parent/'ffmpeg-preview'
+    return str(bundled) if bundled.is_file() and os.access(bundled,os.X_OK) else shutil.which('ffmpeg')
+
+def prune_previews(root,reserve):
+    # Never remove originals or the file currently being encoded. Only this cache is disposable.
+    files=sorted((x for x in root.glob('*.mp4') if re.fullmatch(r'[a-f0-9]{64}\.mp4',x.name) and x.is_file()),key=lambda x:x.stat().st_mtime)
+    used=sum(x.stat().st_size for x in files)
+    for x in files:
+        if used+reserve<=PREVIEW_CACHE_LIMIT and shutil.disk_usage(root).free-reserve>=_preview_min_disk:break
+        try:
+            size=x.stat().st_size;x.unlink();used-=size
+        except FileNotFoundError:pass
+    if used+reserve>PREVIEW_CACHE_LIMIT or shutil.disk_usage(root).free-reserve<_preview_min_disk:raise OSError('预览缓存空间不足')
+
+def encode_preview(source,target):
+    encoder=preview_encoder()
+    if not encoder:raise OSError('预览编码器不可用')
+    root=target.parent;root.mkdir(mode=0o700,parents=True,exist_ok=True)
+    prune_previews(root,PREVIEW_FILE_LIMIT)
+    with tempfile.NamedTemporaryFile(dir=root,prefix='.preview-',suffix='.tmp',delete=False) as f:tmp=Path(f.name)
+    try:
+        cmd=[encoder,'-nostdin','-hide_banner','-v','error','-y','-threads','1','-protocol_whitelist','file,pipe','-f','mov','-enable_drefs','0','-use_absolute_path','0','-i',str(source),
+             '-map','0:v:0','-map','0:a:0?','-sn','-dn','-map_metadata','-1','-map_chapters','-1',
+             '-vf',"scale=min(640\\,iw):min(640\\,ih):force_original_aspect_ratio=decrease:force_divisible_by=2,setsar=1",
+             '-filter_threads','1','-r','24','-c:v','libx264','-threads','1','-preset','veryfast','-profile:v','baseline','-pix_fmt','yuv420p',
+             '-crf','27','-maxrate','420k','-bufsize','840k','-g','24','-c:a','aac','-ac','1','-b:a','48k','-ar','44100',
+             '-movflags','+faststart','-f','mp4',str(tmp)]
+        subprocess.run(cmd,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL,timeout=180,check=True)
+        if not tmp.is_file() or not 32<tmp.stat().st_size<=PREVIEW_FILE_LIMIT:raise OSError('预览文件无效或过大')
+        os.replace(tmp,target)
+    finally:tmp.unlink(missing_ok=True)
+
+def _preview_loop():
+    global _preview_active
+    while True:
+        with _preview_cv:
+            while not _preview_pending:_preview_cv.wait()
+            target,source=_preview_pending.popitem(last=False);_preview_active=target
+        try:
+            if not target.is_file():encode_preview(source,target)
+        except (OSError,subprocess.SubprocessError,ValueError):
+            with _preview_cv:_preview_failures[target]=time.monotonic()
+        finally:
+            with _preview_cv:_preview_active=None;_preview_cv.notify_all()
+
+def preview_request(db_path,source,priority=True):
+    global _preview_started
+    target=preview_file(db_path,source)
+    if target.is_file():
+        try:os.utime(target,None)
+        except OSError:pass
+        return 'ready',target
+    with _preview_cv:
+        expires=time.monotonic()-300
+        for k,v in list(_preview_failures.items()):
+            if v<expires:_preview_failures.pop(k,None)
+        if target in _preview_failures:return 'unavailable',target
+        if not _preview_started:
+            _preview_started=True
+            threading.Thread(target=_preview_loop,name='mi-video-preview',daemon=True).start()
+        if target!=_preview_active:
+            if target not in _preview_pending:
+                if len(_preview_pending)>=64:
+                    if not priority:return 'preparing',target
+                    _preview_pending.popitem(last=True)
+                _preview_pending[target]=source
+            if priority:_preview_pending.move_to_end(target,last=False)
+            _preview_cv.notify()
+    return 'preparing',target
+
+def warm_preview(db_path,j):
+    if not j.get('results'):return
+    meta=j['results'][-1];p,_=video_file(db_path,j,'result-'+str(result_version(meta)))
+    if p:
+        try:preview_request(db_path,p,priority=False)
+        except OSError:pass
+
+def initialize_previews(db,db_path,min_disk):
+    global _preview_min_disk
+    _preview_min_disk=min_disk
+    # Start with recent results; historical versions generate on demand without mutation.
+    with db() as c:jobs=all_jobs(c)
+    for j in jobs[:16]:warm_preview(db_path,j)
+
+def serve_preview(h,db_path,j,key):
+    source,meta=video_file(db_path,j,key)
+    if not source or not meta['mime'].startswith('video/'):return h.error(404,'视频不存在')
+    state,p=preview_request(db_path,source)
+    if urlsplit(h.path).query=='status=1':
+        return h.reply(200,{'state':state,'bytes':p.stat().st_size if state=='ready' and p.is_file() else None})
+    if state!='ready':return h.error(503,'轻量预览暂未就绪，请稍后重试')
+    try:return stream_file(h,p,key,'video/mp4')
+    except FileNotFoundError:return h.error(503,'预览已清理，请重试')
+
+def serve_file(h,db_path,j,key,download=False):
+    p,meta=video_file(db_path,j,key)
+    if not p:return h.error(404,'文件不存在')
+    return stream_file(h,p,key,meta['mime'],download)
+
+def stream_file(h,p,key,mime,download=False,cache_control='private, no-store'):
     size=p.stat().st_size;start,end=0,size-1;status=200
     rang=h.headers.get('Range')
     if rang:
@@ -341,11 +462,12 @@ def serve_file(h,db_path,j,key,download=False):
         if start>=size or end<start:
             h.send_response(416);h.send_header('Content-Range',f'bytes */{size}');h.send_header('Content-Length','0');h.end_headers();return
         status=206
-    h.send_response(status);h.send_header('Content-Type',meta['mime']);h.send_header('Content-Length',str(end-start+1))
-    h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control','private, no-store');h.send_header('X-Content-Type-Options','nosniff')
+    h.send_response(status);h.send_header('Content-Type',mime);h.send_header('Content-Length',str(end-start+1))
+    h.send_header('Accept-Ranges','bytes');h.send_header('Cache-Control',cache_control);h.send_header('X-Content-Type-Options','nosniff')
     if status==206:h.send_header('Content-Range',f'bytes {start}-{end}/{size}')
     if download:h.send_header('Content-Disposition','attachment; filename="'+key+ p.suffix+'"')
     h.end_headers()
+    if h.command=='HEAD':return
     with p.open('rb') as f:
         f.seek(start);left=end-start+1
         try:
@@ -359,6 +481,8 @@ def handle_get(h,db,db_path,path,agent=False):
     try:
         with db() as c:
             if path=='/api/videos':return h.reply(200,{'items':[present(j) for j in all_jobs(c)],**({} if agent else {'worker':worker_access(c)})})
+            m=re.fullmatch(r'/api/videos/('+ID+r')/preview/(source|result-[1-9][0-9]*)',path)
+            if m:return serve_preview(h,db_path,get(c,m[1]),m[2])
             m=re.fullmatch(r'/api/videos/('+ID+r')/file/(source|reference|result-[1-9][0-9]*)',path)
             if m:return serve_file(h,db_path,get(c,m[1]),m[2],urlsplit(h.path).query=='download=1')
         return h.error(404,'not found')
@@ -366,14 +490,17 @@ def handle_get(h,db,db_path,path,agent=False):
 
 def handle_post(h,db,db_path,min_disk,path,agent=False):
     try:
-        if path=='/api/videos/import-existing':return h.reply(200,{'item':present(import_existing(h,db,db_path,min_disk,agent))})
+        if path=='/api/videos/import-existing':
+            j=import_existing(h,db,db_path,min_disk,agent);warm_preview(db_path,j);return h.reply(200,{'item':present(j)})
         m=re.fullmatch(r'/api/videos/('+ID+r')/replace-accepted',path)
         if m:
-            return h.reply(200,{'item':present(replace_accepted(h,db,db_path,min_disk,m[1],agent))})
+            j=replace_accepted(h,db,db_path,min_disk,m[1],agent);warm_preview(db_path,j);return h.reply(200,{'item':present(j)})
         m=re.fullmatch(r'/api/videos/('+ID+r')/upload/(source|reference|result)',path)
         if m:
             if agent and m[2]!='result':return h.error(403,'Agent 仅能上传成品')
-            return h.reply(200,{'item':present(upload(h,db,db_path,min_disk,m[1],m[2]))})
+            j=upload(h,db,db_path,min_disk,m[1],m[2])
+            if m[2]=='result':warm_preview(db_path,j)
+            return h.reply(200,{'item':present(j)})
         d=h.payload(384*1024 if re.fullmatch(r'/api/videos/('+ID+r')/transition',path) else 32*1024)
         if not isinstance(d,dict):raise ValueError('请求格式错误')
         with db() as c:

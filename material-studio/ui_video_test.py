@@ -37,6 +37,18 @@ with tempfile.TemporaryDirectory() as d:
    card.get_by_role('button',name='验收通过，通知用户').click();expect(card).to_contain_text('待你验收')
    with page.expect_download() as download:card.get_by_role('link',name='下载 MP4').click()
    assert Path(download.value.path()).read_bytes()==VIDEO
+   # Preview and original download are distinct authenticated endpoints.
+   preview=card.locator('.video-result').first
+   preview.get_by_role('button',name='预览成品').click()
+   media=preview.locator('video');expect(media).to_be_visible(timeout=30000)
+   assert '/preview/result-1' in media.get_attribute('src')
+   expect(preview.locator('.video-preview-open')).to_be_visible()
+   assert media.evaluate("(v)=>v.playsInline && v.controls")
+   page.wait_for_function("(v)=>v.readyState>=1",arg=media.element_handle(),timeout=15000)
+   data=page.evaluate("""async id=>{let url='/api/videos/'+id+'/preview/result-1';let st=await fetch(url+'?status=1');let range=await fetch(url,{headers:{Range:'bytes=0-31'}});return {status:st.status,details:await st.json(),range:range.status,length:(await range.arrayBuffer()).byteLength,headers:range.headers.get('Content-Range')}}""",j['id'])
+   assert data['status']==200 and data['details']['state']=='ready' and data['range']==206 and data['length']==32 and data['headers'].startswith('bytes 0-31/'),data
+   assert browser.new_context().request.get(URL+'/api/videos/'+j['id']+'/preview/result-1?status=1').status==401
+   preview.get_by_role('button',name='收起预览').click();expect(media).to_have_count(0)
    card.get_by_role('button',name='满意，完成').click();expect(card).to_contain_text('已验收')
    card.get_by_text('完整生成复盘 / 状态记录',exact=True).click()
    card.get_by_text('实际创作方案',exact=True).click();expect(card.get_by_text('标题候选：咪的祝福；字幕方案：按真实对白',exact=True)).to_be_visible()
@@ -56,9 +68,17 @@ with tempfile.TemporaryDirectory() as d:
    older.locator('summary').click();expect(older.locator('.video-result')).to_be_visible()
    with page.expect_download() as download:older.get_by_role('link',name='下载 MP4').click()
    assert Path(download.value.path()).read_bytes()==VIDEO
+   latest.get_by_role('button',name='预览成品').click()
+   expect(latest.locator('video')).to_be_visible(timeout=30000)
+   assert '/preview/result-2' in latest.locator('video').get_attribute('src')
+   latest.get_by_role('button',name='收起预览').click()
+   older.get_by_role('button',name='预览成品').click()
+   expect(older.locator('video')).to_be_visible(timeout=30000)
+   assert '/preview/result-1' in older.locator('video').get_attribute('src')
+   older.get_by_role('button',name='收起预览').click()
    for width in (320,390,1280):
     page.set_viewport_size({'width':width,'height':844});assert page.locator('#videosPane').evaluate('(e)=>e.scrollWidth<=e.clientWidth+1')
    page.locator('#postsTab').click();expect(page.locator('#postsPane')).to_be_visible();expect(page.locator('#videosPane')).to_be_hidden()
    browser.close()
-   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, optional note hidden, persistent creative plan and actual prompt, owner replacement confirmation, current and historical exact downloads, mobile/desktop, existing tabs')
+   print('VIDEO UI PASS: upload, queue, refresh, claim, receipt, result upload, exact download, acceptance, optional note hidden, persistent creative plan and actual prompt, owner replacement confirmation, current and historical exact downloads, authenticated lightweight preview and Range, mobile/desktop, existing tabs')
  finally:p.terminate();p.wait()

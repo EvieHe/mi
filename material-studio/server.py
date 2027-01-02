@@ -326,7 +326,8 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('X-Content-Type-Options','nosniff');self.send_header('X-Frame-Options','DENY');self.send_header('Referrer-Policy','no-referrer')
         self.send_header('Content-Security-Policy',"default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob: https: http:; connect-src 'self'; media-src 'self' blob:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'")
         if cookie: self.send_header('Set-Cookie',cookie)
-        self.end_headers();self.wfile.write(body)
+        self.end_headers()
+        if self.command!='HEAD':self.wfile.write(body)
     def reply(self,code,data,cookie=None): return self.send(code,json.dumps(data,ensure_ascii=False).encode(),cookie=cookie)
     def error(self,code,msg): return self.reply(code,{'error':msg})
     def session_token(self):
@@ -480,6 +481,10 @@ class Handler(BaseHTTPRequestHandler):
                 c.commit();return self.reply(200,result)
             except (ValueError,TypeError,KeyError,OverflowError) as e:
                 c.rollback();return self.error(400,str(e))
+    def do_HEAD(self):
+        path=unquote(urlsplit(self.path).path)
+        if re.fullmatch(r'/api/(?:agent/)?videos/[a-f0-9]{32}/(?:file|preview)/(?:source|reference|result-[1-9][0-9]*)',path):return self.do_GET()
+        return self.error(404,'not found')
     def do_GET(self):
         path=unquote(urlsplit(self.path).path)
         if path=='/healthz':return self.reply(200,{'ok':True})
@@ -832,4 +837,5 @@ class Handler(BaseHTTPRequestHandler):
 
 if __name__=='__main__':
     init()
+    video_jobs.initialize_previews(db,DB,MIN_DISK_FREE)
     ThreadingHTTPServer((os.getenv('BIND','127.0.0.1'),PORT),Handler).serve_forever()

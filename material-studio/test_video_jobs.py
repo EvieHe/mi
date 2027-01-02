@@ -229,5 +229,31 @@ with tempfile.TemporaryDirectory() as t:
         assert req('/api/agent/videos',headers=auth)[0]==401 and not api('/api/videos')['worker']['enabled']
         assert req(rep,replacement,headers=hdr)[0]==401
         print('SCOPED WORKER PASS: private queue read, file download, notification receipt, denied owner actions and unrelated endpoints, immediate revocation')
+        # Real test pattern + tone, never production media: verify compact preview and exact original.
+        testfile=Path(t)/'preview-test.mp4'
+        subprocess.run(['ffmpeg','-nostdin','-v','error','-y','-f','lavfi','-i','testsrc2=size=720x1280:rate=24','-f','lavfi','-i','sine=frequency=440:sample_rate=44100','-t','2','-c:v','libx264','-threads','1','-preset','ultrafast','-crf','14','-c:a','aac',str(testfile)],check=True)
+        data=testfile.read_bytes()
+        j=api('/api/videos/import-existing',data,headers={'Content-Type':'video/mp4','X-Mi-Title':'preview-fixture'})['item']
+        key='/api/videos/'+j['id'];url=key+'/preview/result-1'
+        assert req(url+'?status=1')[0]==401 and req(url)[0]==401
+        for _ in range(90):
+            status=api(url+'?status=1')
+            if status['state']=='ready':break
+            assert status['state']=='preparing',status
+            time.sleep(.2)
+        assert status['state']=='ready',status
+        code,compact,heads=req(url,cookie=ck)
+        assert code==200 and heads['Content-Type']=='video/mp4' and len(compact)<len(data)*.6
+        assert compact.index(b'moov')<compact.index(b'mdat') and req(url,cookie=ck,headers={'Range':'bytes=0-31'})[:2]==(206,compact[:32])
+        with urllib.request.urlopen(urllib.request.Request(BASE+url,method='HEAD',headers={'Cookie':ck}),timeout=5) as h:
+            assert h.status==200 and int(h.headers['Content-Length'])==len(compact) and h.read()==b''
+        assert req(key+'/file/result-1?download=1',cookie=ck)[1]==data
+        out=Path(t)/'preview-out.mp4';out.write_bytes(compact)
+        probe=json.loads(subprocess.check_output(['ffprobe','-v','error','-show_entries','stream=codec_name,width,height:format=duration','-of','json',str(out)]))
+        assert probe['streams'][0]['codec_name']=='h264' and probe['streams'][0]['width']==360 and probe['streams'][0]['height']==640
+        assert probe['streams'][1]['codec_name']=='aac' and abs(float(probe['format']['duration'])-2)<.12
+        assert next(x for x in api('/api/videos')['items'] if x['id']==j['id'])==j
+        assert req(url.replace('result-1','result-9')+'?status=1',cookie=ck)[0]==404
+        print('PREVIEW PASS: private derived 360x640 faststart AAC/H264, Range, exact original, immutable job metadata')
         print('VIDEO QUEUE PASS: authentication, CSRF, upload, private Range download, atomic single claim, uncertain-submit block/resume, first and second attempt, bounded auto retry, saved versions, durable restart, existing catalog')
     finally:p.terminate();p.wait()

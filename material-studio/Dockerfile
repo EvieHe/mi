@@ -1,5 +1,6 @@
 FROM python:3.12-slim
 WORKDIR /app
+RUN apt-get update && apt-get install -y --no-install-recommends ffmpeg && rm -rf /var/lib/apt/lists/*
 RUN pip install --no-cache-dir Pillow==12.0.0
 COPY server.py analytics.py video_jobs.py seed.json ./
 COPY static ./static

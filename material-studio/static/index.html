@@ -247,7 +247,7 @@ async function loadArchive(adding){
 let posts=[];async function switchWorkspace(tab){
  if(tab!=='drafts'&&!$('#draftsPane').hidden&&!(await mayLeaveDraft()))return;
  if(tab==='archive')draftLoaded=false;
- const archive=tab==='archive',isPosts=tab==='posts',isDrafts=tab==='drafts',isAnalytics=tab==='analytics',isVideo=tab==='videos',isMaterials=!archive&&!isPosts&&!isDrafts&&!isAnalytics&&!isVideo;$('#videosPane').hidden=!isVideo;clearInterval(videoTimer);videoTimer=null;if(isVideo){loadVideos();videoTimer=setInterval(()=>{if(!document.hidden&&!$('#videosPane').hidden&&!$('#videoList').querySelector('details[open]')&&!$('#videoList').contains(document.activeElement))loadVideos()},30000);}$('#archivePane').hidden=!archive;if(archive)loadArchive(false);$('#analyticsPane').hidden=!isAnalytics;$('#materialsPane').hidden=!isMaterials;$('#postsPane').hidden=!isPosts;$('#draftsPane').hidden=!isDrafts;$('#nav').hidden=!isMaterials;$('#categories').hidden=!isMaterials;$('.queuebar').hidden=!isMaterials;for(const [id,active] of [['materialsTab',isMaterials],['postsTab',isPosts],['draftsTab',isDrafts],['archiveTab',archive],['analyticsTab',isAnalytics],['videoTab',isVideo]]){$('#'+id).classList.toggle('active',active);$('#'+id).setAttribute('aria-selected',String(active))}history.replaceState(null,'',archive?'#archive':isVideo?'#videos':isAnalytics?'#analytics':isPosts?'#posts':isDrafts?(reviewTab==='approved'?'#drafts-approved':'#drafts'):location.pathname+location.search);if(isPosts)loadPosts();else preparedAlbum=null;if(isDrafts&&!draftLoaded)loadDrafts();if(isMaterials)init();if(isAnalytics)loadAnalytics();}
+ const archive=tab==='archive',isPosts=tab==='posts',isDrafts=tab==='drafts',isAnalytics=tab==='analytics',isVideo=tab==='videos',isMaterials=!archive&&!isPosts&&!isDrafts&&!isAnalytics&&!isVideo;$('#videosPane').hidden=!isVideo;clearInterval(videoTimer);videoTimer=null;if(isVideo){loadVideos();videoTimer=setInterval(()=>{if(!document.hidden&&!$('#videosPane').hidden&&!$('#videoList').querySelector('details[open], .video-preview-open')&&!$('#videoList').contains(document.activeElement))loadVideos()},30000);}$('#archivePane').hidden=!archive;if(archive)loadArchive(false);$('#analyticsPane').hidden=!isAnalytics;$('#materialsPane').hidden=!isMaterials;$('#postsPane').hidden=!isPosts;$('#draftsPane').hidden=!isDrafts;$('#nav').hidden=!isMaterials;$('#categories').hidden=!isMaterials;$('.queuebar').hidden=!isMaterials;for(const [id,active] of [['materialsTab',isMaterials],['postsTab',isPosts],['draftsTab',isDrafts],['archiveTab',archive],['analyticsTab',isAnalytics],['videoTab',isVideo]]){$('#'+id).classList.toggle('active',active);$('#'+id).setAttribute('aria-selected',String(active))}history.replaceState(null,'',archive?'#archive':isVideo?'#videos':isAnalytics?'#analytics':isPosts?'#posts':isDrafts?(reviewTab==='approved'?'#drafts-approved':'#drafts'):location.pathname+location.search);if(isPosts)loadPosts();else preparedAlbum=null;if(isDrafts&&!draftLoaded)loadDrafts();if(isMaterials)init();if(isAnalytics)loadAnalytics();}
 const postTagText=p=>(p.tags||[]).map(t=>'#'+t.replace(/^#+/,'')).join(' ');
 async function copyPostField(value,label){try{if(navigator.clipboard&&navigator.clipboard.writeText)await navigator.clipboard.writeText(value);else{let t=el('textarea');t.value=value;t.style.position='fixed';t.style.opacity='0';($('#dialog').open?$('#dialog'):document.body).append(t);t.select();let ok=document.execCommand('copy');t.remove();if(!ok)throw Error('复制失败')}toast('已复制'+label)}catch(e){toast('复制失败，请进入详情手动复制')}}
 function postCopyActions(p){let row=el('div',undefined,'post-copy-actions');for(let [label,value] of [['标题',p.title],['正文',p.body||''],['标签',postTagText(p)]]){let b=el('button','复制'+label);b.type='button';b.disabled=!value;b.onclick=()=>copyPostField(value,label);row.append(b)}return row}
@@ -443,7 +443,41 @@ function videoLink(j,key,label,download=true){
  let a=el('a',label,'video-link');a.href=videoPath(j)+'/file/'+key+(download?'?download=1':'');if(download)a.download='';return a
 }
 function videoPreview(j,key,label){
- let box=el('div'),b=el('button',label);b.type='button';b.onclick=()=>{if(box.querySelector('video')){box.querySelector('video').remove();b.textContent=label;return}let v=el('video');v.controls=true;v.preload='metadata';v.playsInline=true;v.src=videoPath(j)+'/file/'+key;box.append(v);b.textContent='收起预览'};box.append(b);return box
+ let box=el('div',undefined,'video-preview'),b=el('button',label),status=el('p',undefined,'hint');b.type='button';
+ let active=false,epoch=0,controller=null;
+ const url=videoPath(j)+'/preview/'+key;
+ function stop(){
+  active=false;epoch++;controller?.abort();controller=null;box.classList.remove('video-preview-open');
+  let v=box.querySelector('video');if(v){v.pause();v.removeAttribute('src');v.load();v.remove()}
+  status.remove();box.querySelector('.video-preview-fallback')?.remove();b.textContent=label
+ }
+ b.onclick=async()=>{
+  if(active){stop();return}
+  active=true;const token=++epoch;controller=new AbortController();
+  box.classList.add('video-preview-open');b.textContent='收起预览';status.textContent='正在加载轻量预览…';box.append(status);
+  function fallback(message){
+   if(!active||epoch!==token)return;
+   status.textContent=message;let a=videoLink(j,key,'下载高清原片');a.classList.add('video-preview-fallback');box.append(a)
+  }
+  try{
+   let ready=false;
+   for(let i=0;i<45&&active&&epoch===token;i++){
+    let r=await fetch(url+'?status=1',{cache:'no-store',signal:controller.signal});
+    if(!r.ok)throw Error('预览服务暂不可用');
+    let info=await r.json();
+    if(info.state==='ready'){ready=true;break}
+    if(info.state==='unavailable'){fallback('轻量预览暂无法生成，可下载高清文件。');return}
+    status.textContent='正在生成轻量预览，原始成品已保留…';
+    await new Promise(resolve=>setTimeout(resolve,1500))
+   }
+   if(!active||epoch!==token||!box.isConnected)return;
+   if(!ready){fallback('预览仍在处理中，稍后重新打开即可。');return}
+   let v=el('video');v.controls=true;v.preload='auto';v.playsInline=true;v.setAttribute('playsinline','');v.src=url;
+   status.textContent='轻量预览 · 高清下载不受影响';box.append(v);
+   v.addEventListener('error',()=>{if(active&&epoch===token)fallback('预览播放失败，可重新打开或下载高清文件。')},{once:true});
+   v.play().catch(()=>{}) // iOS may require tapping Play in the native control.
+  }catch(e){if(e.name!=='AbortError')fallback('加载失败，稍后重试或下载高清文件。')}
+ };box.append(b);return box
 }
 function videoCard(j){
  let card=el('article',undefined,'video-card'),head=el('div',undefined,'video-head'),title=el('strong',j.title),state=el('span',videoLabels[j.status]||j.status,'video-pill');head.append(title,state);card.append(head,el('small',(j.status==='imported'?'已有成片 · ':'任务 '+j.id+' · 第'+j.attempt+'次尝试 · ')+new Date(j.updated*1000).toLocaleString('zh-CN')));if(j.message)card.append(el('p',j.message,'video-note'));if(j.feedback)card.append(el('p','本轮调整：'+j.feedback,'hint'));
