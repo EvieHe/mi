@@ -44,7 +44,7 @@ with tempfile.TemporaryDirectory() as d:
    assert '/preview/result-1' in media.get_attribute('src')
    expect(preview.locator('.video-preview-open')).to_be_visible()
    assert media.evaluate("(v)=>v.playsInline && v.controls")
-   page.wait_for_function("(v)=>v.readyState>=1",arg=media.element_handle(),timeout=15000)
+   # Poll the real element instead of wait_for_function string eval (blocked by the production CSP on Playwright 1.51).\n   for _ in range(75):\n    if media.evaluate("(v)=>v.readyState>=1"):break\n    time.sleep(.2)\n   assert media.evaluate("(v)=>v.readyState>=1"),"preview did not load metadata"
    data=page.evaluate("""async id=>{let url='/api/videos/'+id+'/preview/result-1';let st=await fetch(url+'?status=1');let range=await fetch(url,{headers:{Range:'bytes=0-31'}});return {status:st.status,details:await st.json(),range:range.status,length:(await range.arrayBuffer()).byteLength,headers:range.headers.get('Content-Range')}}""",j['id'])
    assert data['status']==200 and data['details']['state']=='ready' and data['range']==206 and data['length']==32 and data['headers'].startswith('bytes 0-31/'),data
    assert browser.new_context().request.get(URL+'/api/videos/'+j['id']+'/preview/result-1?status=1').status==401
